@@ -1,0 +1,75 @@
+# Paths are relative to this file.
+uid_map = "uid-map.csv"
+gid_map = "gid-map.csv"
+
+# Which ids may appear in the maps: single ids and ranges. Set these to your own ranges, because a tight range
+# catches typing mistakes and swapped columns. The default for each is 1000-4294967293.
+# 65534 and 65535 only count when listed by themselves, for example "700, 1000-65533, 65535".
+valid_old_uids = "20000-39999"
+valid_new_uids = "1200000-1299999"
+valid_old_gids = "700, 1000-39999"
+valid_new_gids = "1200000-1299999"
+
+# Ids that must never be changed or handed out, such as local service accounts.
+protected_uids = "30090-30099"
+# protected_gids = "998, 999"
+
+# Set to true if some people have two old ids that become one new id.
+allow_merge = false
+
+# Scanning a host's own disks. The values shown are the defaults, except skip, which is empty.
+# jobs = 16              # workers for each SSD or virtual disk. Default: one for each core, from 8 to 32
+# disk_jobs = 4          # workers for each spinning disk, or one of unknown kind
+# max_disks = 8          # disks to work on at the same time
+# timeout = 3600         # seconds before giving up on a filesystem
+# nice = 19              # CPU priority: 0 is normal, 19 gives way to everything else
+# skip = ["/scratch/finished", "web1:/data"]     # web1:/data is left out only on web1
+# skip_missing_disks = false   # true: a disk in /etc/fstab that isn't mounted is only mentioned
+# records = "idremap-records"
+
+# Shared storage that can't be in Starfish. The values shown are the defaults, except tree_timeout and tree_skip.
+# tree_jobs = 16         # workers
+# tree_timeout = 86400   # seconds before giving up on a tree. Default: never
+# tree_skip = ["/shared/projects/mirror"]
+# snapshot_dirs = [".snapshot", ".zfs"]   # directories with these names are left out
+
+# Many hosts. The values shown are the defaults, except for inventory and exclude_hosts.
+# via = "ansible"                         # or ssh, for sites without Ansible
+# inventory = "hosts.ini"                 # default: the one Ansible is set up with
+# exclude_hosts = "windows,selfmanaged"   # hosts and groups that must never be used
+# forks = 30                              # hosts at the same time
+# connect_timeout = 10                    # seconds
+# python = "/usr/bin/python3"
+# become = "ask"                          # or nopassword, no, env:VARIABLE
+
+# Volumes that Starfish knows. The values shown are the defaults, except sf_host, volumes (all of them) and
+# volume_skip (empty).
+# sf_host = "starfish.example.org"        # run sf there. Default: on this host
+# sf_via = "ssh"                          # how to get there. Or ansible, to use your Ansible setup
+# sf_command = "sf"
+# volumes = ["home", "projects"]          # leave out volumes that are only a copy of another one
+# volume_skip = ["projects:host-backups"] # these directories are left out
+# max_catalog_age = 8                     # days since the last full scan. Leaves room for a weekly one
+# queries = 8                             # questions to Starfish at the same time
+
+# Changing them with Starfish jobs ("sf chown --apply"). agent_dir has no default, and is needed.
+# agent_dir = "/shared/idremap"           # where the Starfish agents find the script and the maps
+# agent_hosts = "starfish_agents"         # copy them there through Ansible. Default: agent_dir is shared
+# workers_per_agent = 8                   # default: what Starfish is set up with
+# volume_workers = ["archive=2"]          # other numbers for some volumes
+# batch_size = 5000                       # entries for one worker at a time
+# poll = 30                               # seconds between looks at the jobs
+
+# Where "verify run" looks. Nothing by default.
+# verify_starfish = true
+# verify_hosts = "servers"                # like --hosts
+# verify_trees = ["/shared/projects"]     # like --roots of "tree chown"
+# verify_tree_host = "fileserver1"        # look at them there. Default: on this host
+# verify_days = 7                         # clean on this many days before "verify status" is happy
+# verify_acls = true                      # look inside ACLs too, on the hosts and in the trees
+
+# Where "container check" searches for compose files and the like, besides those of the containers it finds.
+# container_files = ["/srv", "/opt"]
+
+# Ask only one lookup service in "map verify". Use "sss" where a host has both NIS and sssd.
+# service = "sss"

@@ -1,0 +1,62 @@
+name: Report
+description: Something went wrong, or it worked on a system that we have not tried
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Reports that it simply worked help too. **Everything here is public:** replace user names, host names and paths
+        that you don't want others to see.
+
+        If files were changed in a wrong way, stop and keep the records (`idremap-records`) before you try again.
+  - type: dropdown
+    id: kind
+    attributes:
+      label: What is it?
+      options:
+        - It worked
+        - It did something wrong
+        - It stopped or refused, and I don't know why
+        - Something in the documentation is wrong or missing
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What did you do, and what happened?
+      description: If it went wrong, also what you expected.
+    validations:
+      required: true
+  - type: textarea
+    id: command
+    attributes:
+      label: The command and its output
+      description: Use `-v`. Shorten long output, but keep the lines with PROBLEM, NOT CHECKED or NOT DONE.
+      render: text
+  - type: input
+    id: version
+    attributes:
+      label: Version of idremap
+      description: From `idremap --version`
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: Linux distribution and Python version
+      description: On the admin host, and on the hosts it worked on if that is different
+      placeholder: Ubuntu 24.04 with Python 3.12, hosts on Rocky 9 with Python 3.9
+  - type: input
+    id: storage
+    attributes:
+      label: Storage
+      description: Which system or filesystem, and how it is mounted
+      placeholder: GPFS, native client
+  - type: input
+    id: starfish
+    attributes:
+      label: Version of Starfish
+      description: If you use it
+  - type: input
+    id: scale
+    attributes:
+      label: About how many files and hosts

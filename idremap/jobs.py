@@ -1,0 +1,202 @@
+# Copyright (C) 2026 Scientific Computing and Imaging Institute, University of Utah
+# SPDX-License-Identifier: GPL-3.0-only
+"""Change owners with Starfish jobs. Each job runs our own walk.py --batch on the agents.
+
+Nothing here believes a job because it says "done": what counts is how many entries it did and how many it did not.
+Starting a job and waiting for it are separate commands, so a lost connection never leaves a run without an answer.
+"""
+import re
+import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
+
+from .starfish import AT_ONCE, TOO_LONG, StarfishError, fits, selection
+from .words import plural, progress
+
+FIRST = 100          # entries in the small job that has to succeed before the rest starts
+LOST = 10            # how many times in a row Starfish may fail to answer before we stop asking
+EXPLAIN = {"db_entry_out_of_sync": "changed since the catalog was made", "entry_removed": "removed since the catalog "
+           "was made", "no_output": "refused, see the reasons"}
+NORMAL = {"db_entry_out_of_sync", "entry_removed"}     # people use their files. Try again after the next scan
+CHECKED = "Starfish checked first: "     # its reasons for not giving an entry to our script at all
+HINTS = {"can't open file": "that agent can't see --agent-dir: use a shared directory or --agent-hosts",
+         "Operation not permitted": "is there root squash on that agent's mount?",
+         "Permission denied": "is there root squash on that agent's mount?",
+         "ctime changed": "normal for a file with several names: it is done after the first one, and then Starfish "
+                          "refuses the others. Prove it with a new dry run after the next scan, or with verify paths",
+         "Disk quota exceeded": "the new owner is over quota: raise it and run this again"}
+
+
+def parts(pairs, ids, at_once=AT_ONCE):
+    """[(filters, entries)]: first everything on an old uid, then what is only on an old gid. No entry is in two."""
+    found = {k: sorted({p[k] for p in pairs} & set(ids.get(k, ()))) for k in ("uid", "gid")}
+    result = []
+    for kind, without in (("uid", []), ("gid", found["uid"])):
+        rest = [p for p in pairs if p["uid"] not in without]
+        for n in range(0, len(found[kind]), at_once):
+            part = found[kind][n:n + at_once]
+            entries = sum(p["entries"] for p in rest if p[kind] in part)
+            if entries:
+                result.append(([x for i in part for x in (f"--{kind}", str(i))]
+                               + [x for i in without for x in ("--not", "--uid", str(i))], entries))
+    return result
+
+
+class Jobs:
+    """The jobs of one run."""
+
+    def __init__(self, sf, config, run, on_job):
+        self.sf, self.config, self.run, self.on_job = sf, config, run, on_job
+        self.stop = threading.Event()
+        self.workers = dict(w.rsplit("=", 1) for w in config.volume_workers or [])
+        folder = f"{config.agent_dir.rstrip('/')}/{run}"
+        self.command = f"{config.python} -I {folder}/idremap-walk.py --batch {folder}/job.json"
+
+    def run_all(self, counted, ids, skips, ages, now):
+        """`counted` is what count_all() found with the same ids, skips, ages and now. Adds jobs, done, failed and
+        problems to each volume. One job at a time on a volume, volumes side by side."""
+        with ThreadPoolExecutor(max(1, len(counted))) as pool:
+            running = [pool.submit(self._volume, v, r, ids, selection(skips.get(v, []), ages, now))
+                       for v, r in counted.items()]
+            try:
+                for r in running:
+                    r.result()
+            except KeyboardInterrupt:
+                self.stop.set()
+                print("interrupted: jobs that are running go on in Starfish", file=sys.stderr)
+                for r in running:
+                    r.result()
+
+    def _volume(self, volume, r, ids, select):
+        name = f"idremap-{self.run}-{re.sub(r'[^A-Za-z0-9_.-]', '_', volume)}"
+        try:
+            todo = parts(r["pairs"], ids)
+            # The last part has to name every old uid. Better to know that before the first one was changed.
+            if self.sf.host and not all(fits([self.command, *filters, *select, "x" * 1000]) for filters, _ in todo):
+                raise StarfishError(TOO_LONG.format(self.sf.host))
+            for filters, entries in todo:
+                sizes = [FIRST, None] if entries > FIRST and not r["jobs"] else [None]
+                for limit in sizes:
+                    job = self._job(volume, name, [*filters, *select], limit, {j["id"] for j in r["jobs"]})
+                    r["jobs"].append(job)
+                    if limit is None and len(sizes) > 1:
+                        r["failed"] = 0         # the full job tried what failed in the small one again
+                    r["failed"] += job["failed"]
+                    self.on_job(volume, job)
+                    if not job["ok"]:
+                        r["problems"] += job["problems"]
+                    if limit and job["refused"]:
+                        r["problems"].append(f"a first job with {limit} entries did not work, so the rest was not "
+                                             "started")
+                        return
+        except StarfishError as e:
+            r["problems"].append(str(e))
+        finally:
+            # Starfish hands a skipped directory itself to the script, which leaves it alone.
+            r["done"] = max(0, sum(j["done"] for j in r["jobs"]) - r["left_alone"])
+            if r["entries"] and not r["done"] and not r["problems"]:
+                r["problems"].append("the jobs found nothing to work on")
+            r["complete"] = not r["problems"]
+
+    def _job(self, volume, name, select, limit, earlier):
+        if self.stop.is_set():
+            raise StarfishError("interrupted before everything was started")
+        workers = self.workers.get(volume) or self.config.workers_per_agent
+        # One name for all jobs of a run on this volume, and "never": the first small job changed its entries, and
+        # Starfish would refuse those as out of sync if the next job tried them again.
+        command = ["job", "start", "--yes", "--no-prescan", "--paths-via-stdin", "--no-post-verification",
+                   "--job-name", name, "--rerun-trigger", "never", "--batch-size-bytes", "500G",
+                   "--batch-size-entries", str(self.config.batch_size), "--agent-fail-fast",
+                   "--agent-fail-fast-threshold", "99", "--agent-fail-fast-min-batches", "10",
+                   *(["--workers-per-agent", str(workers)] if workers else []),
+                   *(["--limit", str(limit)] if limit else []), self.command, f"{volume}:", *select]
+        refused = None
+        try:
+            self.sf.ask(*command)
+        except StarfishError as e:
+            refused = e              # it may have started all the same, if only the answer got lost
+        if not refused:
+            progress(f"{volume}: started {name}{f' with the first {limit}' if limit else ''}")
+        return self._wait(volume, name, earlier, refused)
+
+    def _wait(self, volume, name, earlier, refused):
+        lost, seen = 0, None
+        while True:
+            try:
+                new = [j for j in self.sf.ask_list("job", "list", "--name", name)
+                       if j.get("name") == name and j.get("id") not in earlier]
+                if new:
+                    seen, lost = max(new, key=lambda j: j["id"]), 0
+                    state, counts = seen["state"], seen["current_incarnation"]
+                    if state["is_final"]:
+                        return self._result(name, seen, state, counts)
+                    progress(f"{volume}: {state['name']}, {counts['fs_entries_done'] or 0:,} done")
+                else:
+                    lost += 1
+                    if refused and lost > 1:
+                        raise _NotStarted(f"the job did not start: {refused}")
+                    if lost > LOST:
+                        raise _NotStarted(f"Starfish does not know the job {name}, look for it before trying again")
+            except _NotStarted:
+                raise
+            except (StarfishError, KeyError, TypeError) as e:
+                lost += 1
+                if lost > LOST:
+                    raise StarfishError(f"lost track of job {name}, which may still be running: {e}") from None
+            if self.stop.wait(self.config.poll):
+                raise StarfishError(f"interrupted, and job {name} may still be running")
+
+    def _result(self, name, job, state, counts):
+        done, total = counts["fs_entries_done"] or 0, counts["fs_entries_total"] or 0
+        failed = max(counts["fs_entries_failed"] or 0, total - done)
+        result = {"id": job["id"], "name": name, "state": state["name"], "done": done, "failed": failed,
+                  "errors": counts.get("fs_entries_error_stats") or {}, "reasons": {}, "problems": []}
+        problems = result["problems"]
+        if not state["is_successful"]:
+            problems.append(f"job {job['id']} ended as {state['name']}")
+        if failed:
+            why = [EXPLAIN.get(e, e) for e in result["errors"]]
+            problems.append(f"job {job['id']}: {failed:,} failed" + (f" ({'; '.join(why)})" if why else ""))
+        if problems:
+            try:
+                result["reasons"] = reasons(self.sf.ask_list("job", "issues", str(job["id"])))
+            except StarfishError as e:
+                problems.append(f"can't read the reasons: {e}")
+            for why, example in list(result["reasons"].items())[:5]:
+                problems.append(explain(why, example))
+        result["ok"] = not problems
+        # Starfish's own check is judged by its error counts, not its words. No counts at all is not normal.
+        result["refused"] = bool(not state["is_successful"] or set(result["errors"]) - NORMAL
+                                 or failed and not result["errors"]
+                                 or any(not why.startswith(CHECKED) for why in result["reasons"]))
+        return result
+
+
+class _NotStarted(StarfishError):
+    pass
+
+
+def explain(why, example):
+    hint = next((f" ({h})" for text, h in HINTS.items() if text in why), "")
+    return why + hint + (f", for example {example}" if example else "")
+
+
+def reasons(issues):
+    """{reason: an example}. Lines from our script look like "idremap: REASON: PATH"."""
+    found = {}
+    for issue in issues:
+        text = str(issue.get("error_message") or issue.get("msg") or "").strip()
+        m = re.fullmatch(r"idremap: (.+?): (/.*)", text, re.DOTALL)
+        if m:
+            found.setdefault(m[1], m[2])
+            continue
+        m = re.fullmatch(r'path="(.*)" pre-verification: (.+?)(?: from \S+ to \S+)?', text, re.DOTALL)
+        if m:
+            found.setdefault(CHECKED + m[2], m[1])
+            continue
+        m = re.match(r"Command did not return result for (\d+) paths[^\[]*(?:\['([^']+)')?", text)
+        if m:
+            found.setdefault(f"no answer for {plural(int(m[1]), 'path')}", m[2] or "")
+        elif text and not text.startswith("idremap: "):
+            found.setdefault(text.splitlines()[-1][:200], issue.get("path") or "")
+    return found

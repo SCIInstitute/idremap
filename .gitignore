@@ -1,0 +1,15 @@
+# Local to each site or developer. Never published.
+/private/
+/CLAUDE.local.md
+/.claude/
+
+idremap-records/
+__pycache__/
+*.pyc
+*~
+.venv/
+/build/
+/dist/
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
