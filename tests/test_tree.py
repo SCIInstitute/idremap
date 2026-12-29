@@ -120,8 +120,9 @@ def test_snapshots_are_left_out_and_named(cli, tree):
     (tree / "sub/snaps/file").write_text("x")
     # Not a real one, so it is left out, but not without a warning.
     r = cli("--dry-run", "--roots", tree, "--snapshot-dirs", "old,snaps")
-    assert r.returncode == 2 and "4 entries would change" in r.stdout and "PROBLEM" in r.stdout
-    assert "sub/snaps: not walked" in r.stdout and "somebody may have made it" in r.stdout
+    assert "4 entries would change" in r.stdout and "sub/snaps: not walked" in r.stdout
+    by_root = os.geteuid() == 0              # then it does look like a real one
+    assert r.returncode == (1 if by_root else 2) and ("somebody may have made it" in r.stdout) != by_root
     r = cli("--dry-run", "--roots", tree)
     assert "6 entries would change" in r.stdout
 

@@ -78,11 +78,14 @@ def test_container_storage_under_its_other_names():
 
 
 def test_container_storage_that_only_a_running_container_shows():
-    table = ROOT + ("40 20 0:50 / /big/dock/overlay2/ab/merged rw - overlay overlay rw,lowerdir=/big/dock/overlay2/l/X,"
-                    "upperdir=/big/dock/overlay2/ab/diff,workdir=/big/dock/overlay2/ab/work\n"
+    name, pod = "0123456789abcdef" * 4, "fedcba9876543210" * 4
+    table = ROOT + (f"40 20 0:50 / /big/dock/overlay2/{name}/merged rw - overlay overlay rw,lowerdir=/big/dock/overlay2/l/X,"
+                    f"upperdir=/big/dock/overlay2/{name}/diff,workdir=/big/dock/overlay2/{name}/work\n"
+                    f"42 20 0:52 / /pods/overlay/{pod}/merged rw - overlay overlay rw,upperdir=/pods/overlay/{pod}/diff\n"
+                    "43 20 0:53 / /mnt/mine rw - overlay overlay rw,lowerdir=/,upperdir=/home/overlay/mine/up\n"
                     "41 20 0:51 / /mnt/live rw - overlay overlay rw,lowerdir=/,upperdir=/srv/up,workdir=/srv/work\n")
     found = walk.container_storage(table, etc="/nowhere")
-    assert "/big/dock" in found and "/var/lib/rancher" in found and not {"/", "/srv", "/srv/up"} & set(found)
+    assert {"/big/dock", "/pods", "/var/lib/rancher"} <= set(found) and not {"/", "/srv", "/srv/up", "/home"} & set(found)
 
 
 def test_container_storage_from_the_settings_of_containerd(tmp_path):
@@ -172,6 +175,42 @@ def test_the_workers_stop_with_the_main_process(tmp_path, number):
         for w in workers:
             if os.path.exists(f"/proc/{w}"):
                 os.kill(int(w), signal.SIGKILL)
+
+
+def test_a_walk_started_with_nohup_goes_on_after_logout(tree):
+    job = {"uid": {str(UID): [NEW, "alice"]}, "roots": [str(tree)], "jobs": 1}
+    p = subprocess.Popen(["nohup", sys.executable, "-I", str(WALK)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                         stderr=subprocess.DEVNULL, text=True)
+    time.sleep(0.3)                          # it waits for its job, and has not set up its signals yet
+    p.stdin.write(json.dumps(job))
+    p.stdin.close()
+    line = p.stdout.readline()
+    while p.poll() is None:
+        p.send_signal(signal.SIGHUP)
+        time.sleep(0.002)
+    events = [json.loads(x) for x in [line, *p.stdout.read().splitlines()]]
+    assert complete(events)
+
+
+def test_a_walk_in_the_background_of_a_script_can_be_stopped(tmp_path):
+    # A shell starts those with SIGINT ignored, and idremap passes on Ctrl-C with that signal.
+    for n in range(300):
+        (tmp_path / "many" / str(n)).mkdir(parents=True)
+    job = {"uid": {str(UID): [NEW, "alice"]}, "roots": [str(tmp_path / "many")], "jobs": 1}
+    p = subprocess.Popen([sys.executable, "-I", str(WALK)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+                         preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_IGN))
+    p.stdin.write(json.dumps(job))
+    p.stdin.close()
+    workers = []
+    while not workers and p.poll() is None:
+        with open(f"/proc/{p.pid}/task/{p.pid}/children") as f:
+            workers = f.read().split()
+    os.kill(int(workers[0]), signal.SIGSTOP)
+    p.send_signal(signal.SIGINT)
+    time.sleep(0.3)
+    os.kill(int(workers[0]), signal.SIGCONT)
+    assert not complete([json.loads(x) for x in p.stdout.read().splitlines()])
+    p.wait(10)
 
 
 # ---- places that must not look clean ----

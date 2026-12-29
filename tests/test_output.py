@@ -152,7 +152,10 @@ def test_ctrl_c_lets_the_workers_finish_and_reports(tmp_path):
                           "local", "chown", "--apply", "--gid-map", "g.csv", "--roots", str(big), "--jobs", "1"],
                          cwd=tmp_path, env={**os.environ, **IDS, "PYTHONPATH": SOURCE}, stdout=subprocess.PIPE,
                          stderr=subprocess.PIPE, text=True)
-    time.sleep(1.5)
+    # Not before it is really at work: on a busy machine even the start of Python takes a while.
+    until = time.time() + 30
+    while time.time() < until and not any(d.stat().st_gid == OTHER for d in big.iterdir()):
+        time.sleep(0.05)
     began = time.time()
     p.send_signal(signal.SIGINT)
     out, err = p.communicate(timeout=20)

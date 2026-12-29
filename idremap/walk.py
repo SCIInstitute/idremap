@@ -262,7 +262,7 @@ def container_storage(mountinfo="", etc="/etc"):
     for line in mountinfo.splitlines():
         kind, _, options = line.split(" - ", 1)[1].partition(" ")
         for folder in re.findall(r"(?:upperdir|workdir)=(/[^,]+)", options) if kind == "overlay" else ():
-            m = re.match(r"(/.+?)/(?:overlay2?|io\.containerd\.[^/]+|rootfs/overlayfs)/", _unescape(folder))
+            m = re.match(r"(/.+?)/(?:overlay2?/[0-9a-z]{25,64}(?:-init)?|io\.containerd\.[^/]+)/", _unescape(folder))
             if m:
                 found.add(m[1])
     found = {os.path.normpath(p) for p in found}
@@ -1162,7 +1162,10 @@ def main():
     # Ctrl-C: let the workers finish the directory they are in, and report what was done until then.
     interrupted = []
     for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
-        signal.signal(number, lambda *_: interrupted.append(True))
+        # With nohup it goes on after the logout. SIGINT is ignored in every background job of a script, but it still
+        # has to work, because idremap itself sends it.
+        if number != signal.SIGHUP or signal.getsignal(number) != signal.SIG_IGN:
+            signal.signal(number, lambda *_: interrupted.append(True))
     waiting, running, told, walked = [], [], time.time(), 0
     for r in roots:
         try:
