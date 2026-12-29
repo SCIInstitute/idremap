@@ -66,6 +66,7 @@ class Config:
     verify_hosts: str | None = None
     verify_trees: list | None = None
     verify_tree_host: str | None = None
+    verify_local_trees: list | None = None   # these are on the disk that the host starts from, and that's fine
     verify_acls: bool = False
     verify_days: int = 7
     container_files: list | None = None
@@ -79,7 +80,7 @@ NUMBERS = {**TUNING, "tree_jobs": (1, None), "tree_timeout": (1, None), "forks":
            "verify_days": (1, None)}
 LISTS = {"skip": "directories", "tree_skip": "directories", "snapshot_dirs": "directory names",
          "volumes": "volumes", "volume_skip": "VOLUME:DIR", "volume_workers": "VOLUME=N", "verify_trees": "directories",
-         "container_files": "directories"}
+         "verify_local_trees": "directories",         "container_files": "directories"}
 ID_SETS = ("valid_old_uids", "valid_new_uids", "valid_old_gids", "valid_new_gids", "protected_uids",
            "protected_gids")
 SWITCHES = ("allow_merge", "skip_missing_disks", "verify_starfish", "verify_acls")
@@ -121,7 +122,7 @@ def _read_file(path, names):
         folder = os.path.dirname(os.path.abspath(path))
         if name in PATHS:
             data[name] = os.path.join(folder, value)
-        elif name in ("skip", "tree_skip", "verify_trees", "container_files"):
+        elif name in ("skip", "tree_skip", "verify_trees", "verify_local_trees", "container_files"):
             data[name] = [v if re.match(r"[^/:]+:/", v) else os.path.join(folder, v) for v in value]
     return data
 

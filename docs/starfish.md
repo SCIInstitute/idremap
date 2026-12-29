@@ -94,11 +94,13 @@ What it does:
   If any of those is refused, for example because of root squash, the rest
   of that volume is not started.
 - Right before a change, the script looks at the file itself. One that is no
-  longer on an old id is left alone. One that was read or changed since the
-  scan, in a run with an age, counts as failed. So does one in a directory
-  that a user replaced by a link.
+  longer on an old id is left alone. So is one that was read or changed since
+  the scan, in a run with an age: the output says how many. One in a
+  directory that a user replaced by a link counts as failed.
 - Symbolic links, setuid, setgid and file capabilities are handled as they
-  are for local disks.
+  are for local disks. But unlike there, **the output doesn't name the files
+  with setuid or setgid**. To see them before the change, use `tree chown
+  --dry-run` on the same directories.
 - Volumes are worked on side by side. `--workers-per-agent N` sets the
   workers for all of them, and `--volume-workers VOLUME=N ...` for some,
   such as few for spinning disks.
@@ -120,9 +122,9 @@ and every file was right on the disk. The next dry run, once the catalog is
 up to date, shows whether anything is really left. See [Hard
 links](lessons.md#hard-links).
 
-It exits with 0 if every job did everything, and 2 if anything failed or was
-not started. The record of each run is in `idremap-records` (or
-`--records DIR`).
+It exits with 0 if every job did everything, 1 if some files were left
+because of their age, and 2 if anything failed or was not started. The
+record of each run is in `idremap-records` (or `--records DIR`).
 
 ## With or without the Starfish scan accelerator
 

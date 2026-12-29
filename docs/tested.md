@@ -32,6 +32,11 @@ all:
   can use up the memory of the admin host.
 - A directory that somebody renames during a walk can be missed. The output
   says how many went away. Run it again.
+- `/etc/subuid` and `/etc/subgid` are only checked on the host that does the
+  walk, not on others that mount the same storage.
+- Starfish jobs put setuid and setgid back without naming those files.
+- `container check` leaves out directories called `.snapshot` and `.zfs`
+  without saying so, also if a user made them.
 - Over NFS the server decides whether looking into a directory changes its
   access time.
 

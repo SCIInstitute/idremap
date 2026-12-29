@@ -114,8 +114,9 @@ def ids_standing(folder, key, ids, leave_out=()):
     return result
 
 
-def look_at_paths(file, ids, workers=16):
-    """Look at every path of a list on the disk itself. ids: {"uid": old ids, "gid": old ids}."""
+def look_at_paths(file, ids, workers=16, local=False):
+    """Look at every path of a list on the disk itself. ids: {"uid": old ids, "gid": old ids}.
+    local: the list is from a disk of this host, so what isn't there was deleted, and no volume is missing."""
     result = {"paths": 0, "looked_at": 0, "on_old_ids": 0, "gone": 0, "examples": [], "gone_examples": [], "errors": {},
               "not_there": []}
     there, not_there = {}, set()             # {start of the path: [paths, gone]}, and volumes that aren't mounted
@@ -137,7 +138,7 @@ def look_at_paths(file, ids, workers=16):
                 for path, answer in zip(part, pool.map(_look, part, chunksize=500)):
                     _add(result, there, not_there, path, answer, ids)
     away = {start for start, (paths, gone) in there.items() if paths == gone}
-    result["not_there"] = sorted(away | {p for p in not_there if not any(p.startswith(a + "/") for a in away)})
+    result["not_there"] = [] if local else sorted(away | {p for p in not_there if not any(p.startswith(a + "/") for a in away)})
     return result
 
 

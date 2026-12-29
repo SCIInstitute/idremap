@@ -42,6 +42,8 @@ shows where an old id is:
   file, for example in a home directory with root squash, it counts as
   `NOT CHECKED`. Search that project with `--files` on a host that has no
   root squash for it.
+- A line of more than 4,096 characters isn't searched, for example in JSON
+  without line breaks. That file counts as `NOT CHECKED` too.
 - **It doesn't see** files inside named Docker volumes, accounts baked into
   an image that no container uses by name, stopped containers of ordinary
   users with their own (rootless) Podman or Docker, and settings that exist

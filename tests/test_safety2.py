@@ -260,6 +260,7 @@ def test_records_are_private_and_never_written_through_a_link(tmp_path):
 def test_root_does_not_trust_a_records_directory_of_everybody(tmp_path, monkeypatch):
     (tmp_path / "records").mkdir()
     (tmp_path / "records").chmod(0o777)
+    monkeypatch.setenv("SUDO_UID", str(os.getuid()))
     monkeypatch.setattr(os, "geteuid", lambda: 0)
     with pytest.raises(cli.Stop, match="others can write"):
         cli._records(str(tmp_path / "records"))

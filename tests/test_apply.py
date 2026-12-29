@@ -235,7 +235,7 @@ def test_a_signal_waits_until_setuid_is_back(tree, number):
 
 def test_a_worker_stops_in_the_middle_of_a_big_directory(tree):
     w = walk.Walk.__new__(walk.Walk)
-    w.tree, w.stop = False, type("Stop", (), {"is_set": lambda self: True})()
+    w.tree, w.device, w.stop = False, os.stat(tree).st_dev, type("Stop", (), {"is_set": lambda self: True})()
     counts = walk._empty_counts()
     w._directory(str(tree), [], counts)
     assert counts["entries"] == 0

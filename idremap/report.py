@@ -99,6 +99,7 @@ def _add_volumes(run, data, end):
             run["states"][volume] = DONE if r["complete"] else PARTLY if r["done"] else NOT_DONE
             run["touched"].append(f"volume {volume}")
         run["changed"] += r["done"]
+        run["too_new"] += r.get("too_new", 0)
 
 
 def _state(result):

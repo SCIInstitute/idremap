@@ -36,19 +36,27 @@ def install(folder, run, script, job):
 def _check(folder):
     """The directory and everything above it, as far as it is there."""
     path = folder
-    while True:
+    while path != "/":
         if os.path.islink(path):
             raise InstallError(f"{path} is a link. Use the real path, {os.path.realpath(folder)}")
-        if not os.path.exists(path):
-            path = os.path.dirname(path)
-            continue
-        st = os.stat(path)
-        if st.st_uid not in (0, os.geteuid()):
-            raise InstallError(f"{path} belongs to uid {st.st_uid}, and the agents would run a script from it as root")
-        if st.st_mode & 0o022 and not (st.st_mode & stat.S_ISVTX and path != folder):
-            raise InstallError(f"others can write to {path}, and the agents would run a script from it as root")
+        path = os.path.dirname(path)
+    why = unsafe(folder, {0, os.geteuid()})
+    if why:
+        raise InstallError(f"{why}, and the agents would run a script from it as root")
+
+
+def unsafe(folder, owners):
+    """Why somebody else could put something into this directory or in its place, or None. It doesn't have to exist."""
+    path = folder
+    while True:
+        if os.path.exists(path):
+            st = os.stat(path)
+            if st.st_uid not in owners:
+                return f"{path} belongs to uid {st.st_uid}"
+            if st.st_mode & 0o022 and not (st.st_mode & stat.S_ISVTX and path != folder):
+                return f"others can write to {path}"
         if path == "/":
-            return
+            return None
         path = os.path.dirname(path)
 
 

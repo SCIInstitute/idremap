@@ -125,7 +125,10 @@ def start_job(data, args):
            "current_incarnation": {"fs_entries_total": len(chosen), "fs_entries_done": done, "fs_entries_failed": failed,
                                    "fs_entries_error_stats": errors},
            "paths": worked,
-           "issues": [{"error_message": line} for line in r.stderr.splitlines()]
+           # Like the real one: everything is tried twice, and it says itself for how many there was no answer.
+           "issues": [{"error_message": line} for line in 2 * (r.stderr.splitlines() + (
+               [f"Command did not return result for {failed - len(changed)} paths (limited: to 10): ['{paths[0]}']; "]
+               if failed > len(changed) else []))]
            + [{"error_message": f'path="{mount}/{p}" pre-verification: file mtime changed from 17982{n:05} to 1798276747'}
               for n, p in enumerate(changed)]}
     with jobs() as known:

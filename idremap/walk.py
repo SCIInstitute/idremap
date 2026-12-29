@@ -39,6 +39,7 @@ import signal
 import stat
 import struct
 import sys
+import threading
 import time
 
 LOCAL = {"ext2", "ext3", "ext4", "xfs", "btrfs", "zfs", "f2fs", "reiserfs", "jfs", "ufs", "bcachefs"}
@@ -179,7 +180,7 @@ def mount_table(text):
     return mounts
 
 
-def plan_mounts(text, containers):
+def plan_mounts(text, containers, skip=()):
     """From /proc/self/mountinfo: (paths to walk, [(path, why not, is that a problem)])."""
     mounts = mount_table(text)
     ours, not_walked = [], []
@@ -199,12 +200,14 @@ def plan_mounts(text, containers):
             not_walked.append((path, f"image or overlay ({kind})", False))
         elif kind not in LOCAL:
             not_walked.append((path, f"unknown filesystem type {kind}: use --roots if it should be walked", True))
+        elif _under(path, skip):             # before looking for copies: its files can have another name, to be walked
+            not_walked.append((path, "skipped as asked", False))
         else:
             ours.append(path)
     # The mounts that show most of a filesystem first: another one is only a copy if the first one is really walked.
     chosen = []
     for path in sorted(ours, key=lambda p: len(mounts[p][1].rstrip("/"))):
-        twin = _twin(path, mounts, chosen)
+        twin = _twin(path, mounts, chosen, skip)
         if twin:
             not_walked.append((path, f"same files as {twin}", False))
         else:
@@ -212,7 +215,7 @@ def plan_mounts(text, containers):
     return [p for p in ours if p in chosen], not_walked
 
 
-def _twin(path, mounts, walk):
+def _twin(path, mounts, walk, skip):
     """Another mount that we walk and that already shows these files, as with a bind mount."""
     device, root, kind = mounts[path]
     for other in walk:
@@ -225,8 +228,8 @@ def _twin(path, mounts, walk):
         if kind != "btrfs" and _under(root, (other_root,)):
             original = os.path.normpath(os.path.join(other, os.path.relpath(root, other_root)))
             # A walk stops at every mount. If one covers the original, such as a directory mounted onto itself, the
-            # walk of `other` never gets to these files.
-            if not any(m != other and _under(original, (m,)) and _under(m, (other,)) for m in mounts):
+            # walk of `other` never gets to these files. The same if the original is to be skipped.
+            if not _under(original, skip) and not any(m != other and _under(original, (m,)) and _under(m, (other,)) for m in mounts):
                 return other
     return None
 
@@ -303,16 +306,21 @@ def missing_mounts(fstab, mountinfo, asked=()):
     missing = []
     for line in fstab.splitlines():
         fields = line.split()
-        if len(fields) < 3 or fields[0].startswith("#") or fields[2] in ("swap", "none"):
+        if len(fields) < 3 or fields[0].startswith("#") or fields[2] == "swap":
+            continue
+        bind = len(fields) > 3 and bool({"bind", "rbind"} & set(fields[3].split(",")))       # their type means nothing
+        if fields[2] == "none" and not bind:
             continue
         path = os.path.normpath(_unescape(fields[1]))
         holds = any(_under(r, (path,)) for r in asked)
-        if fields[2] not in LOCAL | {"auto"} and (not holds or fields[2] in VIRTUAL):
+        if not bind and fields[2] not in LOCAL | {"auto"} and (not holds or fields[2] in VIRTUAL):
             continue
         if not path.startswith("/") or path in mounted or os.path.realpath(path) in mounted:
             continue
         if holds:
             missing.append((path, "in /etc/fstab but not mounted, and it should hold what you asked for", True))
+        elif bind and not any(_under(path, (r,)) for r in asked) and os.path.isdir(_unescape(fields[0])):
+            missing.append((path, f"in /etc/fstab but not mounted. Its files are in {_unescape(fields[0])}", False))
         elif len(fields) > 3 and "noauto" in fields[3].split(","):
             missing.append((path, "in /etc/fstab as noauto, and not mounted now", False))
         else:
@@ -826,7 +834,18 @@ class Walk:
                         self.pending.value -= 1
         finally:
             self.todo.cancel_join_thread()     # after a timeout, don't wait for others to take what is left
-            self.results.put(counts)
+            self._send(counts)
+
+    def _send(self, counts):
+        """If the main process was killed, nobody reads them, and this process would wait for that forever."""
+        self.results.put(counts)
+        self.results.close()
+        sending = threading.Thread(target=self.results.join_thread, daemon=True)
+        sending.start()
+        while sending.is_alive():
+            if os.getppid() != self.parent:
+                os._exit(1)
+            sending.join(0.2)
 
     def _directory(self, path, stack, counts):
         try:
@@ -836,8 +855,11 @@ class Walk:
             return
         try:
             # Looking into a directory can mount something there, and then these are not our entries.
-            if self.tree and os.fstat(folder).st_dev != self.device:
-                _failed(counts, None, path, OTHER_MOUNT)
+            if os.fstat(folder).st_dev != self.device:
+                if self.tree:
+                    _failed(counts, None, path, OTHER_MOUNT)
+                elif self._other_device(path, counts):
+                    _failed(counts, None, path, NEW_MOUNT)             # it is gone again, but we didn't look
                 return
             with os.scandir(folder) as entries:
                 for n, e in enumerate(entries):
@@ -1020,6 +1042,8 @@ def batch(job, paths):
             failed.setdefault(problem.strerror or str(problem), []).append(name)
             continue
         answer += [path, done.encode()]
+    if TOO_NEW in failed:                    # jobs.py compares this with the count of Starfish
+        print(f"idremap: {len(failed[TOO_NEW])} {TOO_NEW}", file=sys.stderr)
     for why, names in failed.items():
         shown = [ascii(n)[1:-1] if "\n" in n or not n.isprintable() else n for n in names[:EXAMPLES]]
         if len(names) > EXAMPLES:
@@ -1052,7 +1076,10 @@ def not_mounted(path):
         folder, below = os.path.dirname(folder), folder
     if os.stat(folder).st_dev != os.stat(HOST_DISK).st_dev:
         return None
-    return below if any(os.scandir(folder)) else folder
+    try:
+        return below if os.listdir(folder) else folder
+    except OSError:                          # it can't be seen, so it isn't known
+        return folder
 
 
 def set_priority(job):
@@ -1085,13 +1112,14 @@ def main():
                      container_ids(os.path.join(etc, "subgid")))
     rules = Rules(uid, gid, job.get("mtime"), job.get("atime"))
 
+    names = {job.get("host", ""), os.uname().nodename}
+    wanted = [os.path.abspath(s) for s in skips_for(job.get("skip", []), names)]
+    skip = sorted({name for s in wanted for name in real_names(s)})
     containers = container_storage(mountinfo, job.get("etc", "/etc"))
     if job.get("roots"):
         roots, not_walked = plan_roots(job["roots"], mountpoints)
     else:
-        roots, not_walked = plan_mounts(mountinfo, containers)
-    wanted = [os.path.abspath(s) for s in skips_for(job.get("skip", []), {job.get("host", ""), os.uname().nodename})]
-    skip = sorted({name for s in wanted for name in real_names(s)})
+        roots, not_walked = plan_mounts(mountinfo, containers, skip)
     asked = [n for r in job.get("roots") or [] for n in {os.path.abspath(r), os.path.realpath(r)}]
     try:
         with open(os.path.join(etc, "fstab")) as f:
@@ -1109,9 +1137,14 @@ def main():
                for path, why, problem in missing]
     # On one host this is a mistake. On many, a directory that only some of them have is normal, and _typos() in cli.py
     # notices if none of them has it.
-    for_us = {os.path.abspath(s.partition(":")[2]) for s in job.get("skip", []) if not s.startswith("/")}
+    for_us = {os.path.abspath(s) for s in skips_for([s for s in job.get("skip", []) if not s.startswith("/")], names)}
     typos = [(folder, NO_SUCH_SKIP, tree or not job.get("host") or folder in for_us) for folder in wanted
              if not is_there(folder) and not any(_under(folder, (path,)) for path, _, _ in missing)]
+    if job.get("only_skips"):                # a quick look before anything changes on any host
+        for path, why, problem in typos:
+            emit("not walked", path=path, why=why, problem=problem)
+        emit("end", complete=not any(problem for _, _, problem in typos), seconds=round(time.time() - began, 1))
+        return
     not_walked = [n for n in not_walked if n[0] not in {path for path, _, _ in missing}] + missing
     not_walked += [(r, "skipped as asked", False) for r in roots if _under(r, skip)]
     roots = [r for r in roots if not _under(r, skip)]

@@ -11,6 +11,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 
 from .starfish import AT_ONCE, TOO_LONG, StarfishError, fits, no_folders, selection
+from .walk import TOO_NEW
 from .words import plural, progress
 
 FIRST = 100          # entries in the small job that has to succeed before the rest starts
@@ -19,6 +20,7 @@ EXPLAIN = {"db_entry_out_of_sync": "changed since the catalog was made", "entry_
            "was made", "no_output": "refused, see the reasons"}
 NORMAL = {"db_entry_out_of_sync", "entry_removed"}     # people use their files. Try again after the next scan
 CHECKED = "Starfish checked first: "     # its reasons for not giving an entry to our script at all
+NO_ANSWER = "no answer for"
 HINTS = {"can't open file": "that agent can't see --agent-dir: use a shared directory or --agent-hosts",
          "Operation not permitted": "is there root squash on that agent's mount?",
          "Permission denied": "is there root squash on that agent's mount?",
@@ -70,7 +72,7 @@ class Jobs:
 
     def _volume(self, volume, r, ids, select):
         name = f"idremap-{self.run}-{re.sub(r'[^A-Za-z0-9_.-]', '_', volume)}"
-        worked = False
+        worked, r["too_new"] = False, 0
         try:
             todo = parts(r["pairs"], ids)
             # The last part has to name every old uid. Better to know that before the first one was changed.
@@ -82,13 +84,14 @@ class Jobs:
                     job = self._job(volume, name, [*filters, *select], limit, {j["id"] for j in r["jobs"]})
                     r["jobs"].append(job)
                     if limit is None and len(sizes) > 1:
-                        r["failed"] = 0         # the full job tried what failed in the small one again
+                        r["failed"] = r["too_new"] = 0      # the full job tried what failed in the small one again
                     r["failed"] += job["failed"]
+                    r["too_new"] += job.get("too_new", 0)
                     self.on_job(volume, job)
                     worked = worked or job["done"] > 0
                     if not job["ok"]:
                         r["problems"] += job["problems"]
-                    elif not job["done"]:
+                    elif not job["done"] and not job.get("too_new"):
                         r["problems"].append(f"job {job['id']} found nothing to work on, though the catalog had "
                                              f"{plural(entries, 'entry', 'entries')} for it")
                     if job["refused"]:
@@ -100,7 +103,7 @@ class Jobs:
         finally:
             # Starfish hands a skipped directory itself to the script, which leaves it alone.
             r["done"] = max(0, sum(j["done"] for j in r["jobs"]) - r["left_alone"])
-            if r["entries"] and not r["done"] and not r["problems"]:
+            if r["entries"] and not r["done"] and not r["too_new"] and not r["problems"]:
                 r["problems"].append("the jobs found nothing to work on")
             r["complete"] = not r["problems"]
 
@@ -156,26 +159,48 @@ class Jobs:
         done, total = counts["fs_entries_done"] or 0, counts["fs_entries_total"] or 0
         failed = max(counts["fs_entries_failed"] or 0, total - done)
         result = {"id": job["id"], "name": name, "state": state["name"], "done": done, "failed": failed,
-                  "errors": counts.get("fs_entries_error_stats") or {}, "reasons": {}, "problems": []}
-        problems = result["problems"]
-        if not state["is_successful"]:
+                  "errors": counts.get("fs_entries_error_stats") or {}, "reasons": {}, "problems": [], "too_new": 0}
+        problems, unread = result["problems"], None
+        if failed or not state["is_successful"]:
+            try:
+                issues = self.sf.ask_list("job", "issues", str(job["id"]))
+                result["reasons"] = reasons(issues)
+                failed = self._too_new(result, issues)
+            except StarfishError as e:
+                unread = f"can't read the reasons: {e}"
+        # Starfish also says "failed" when no entry got an answer, and leaving all of them was right.
+        ended_well = state["is_successful"] or state["name"] == "failed" and result["too_new"] == total > 0
+        if not ended_well:
             problems.append(f"job {job['id']} ended as {state['name']}")
         if failed:
             why = [EXPLAIN.get(e, e) for e in result["errors"]]
             problems.append(f"job {job['id']}: {failed:,} failed" + (f" ({'; '.join(why)})" if why else ""))
         if problems:
-            try:
-                result["reasons"] = reasons(self.sf.ask_list("job", "issues", str(job["id"])))
-            except StarfishError as e:
-                problems.append(f"can't read the reasons: {e}")
+            problems += [unread] if unread else []
             for why, example in list(result["reasons"].items())[:5]:
                 problems.append(explain(why, example))
         result["ok"] = not problems
         # Starfish's own check is judged by its error counts, not its words. No counts at all is not normal.
-        result["refused"] = bool(not state["is_successful"] or set(result["errors"]) - NORMAL
+        result["refused"] = bool(not ended_well or set(result["errors"]) - NORMAL
                                  or failed and not result["errors"]
                                  or any(not why.startswith(CHECKED) for why in result["reasons"]))
         return result
+
+    @staticmethod
+    def _too_new(result, issues):
+        """Take out the entries that our script left because of their age, and return how many others failed. Starfish
+        only says that they have no answer, and our script how many it left. Starfish tries an entry twice, so both count
+        it twice. Only if they agree there was no other reason."""
+        errors = result["errors"]
+        found = [re.fullmatch(rf"idremap: (\d+) {re.escape(TOO_NEW)}", _text(i)) for i in issues]
+        left = sum(int(m[1]) for m in found if m)
+        if left and left == errors.get("no_output"):
+            result["too_new"] = round(result["failed"] * left / sum(errors.values()))
+            result["failed"] -= result["too_new"]
+            result["errors"] = {e: n for e, n in errors.items() if e != "no_output"}
+            result["reasons"] = {why: example for why, example in result["reasons"].items()
+                                 if why != TOO_NEW and not why.startswith(NO_ANSWER)}
+        return result["failed"]
 
 
 class _NotStarted(StarfishError):
@@ -187,11 +212,15 @@ def explain(why, example):
     return (why + hint + (f", for example {example}" if example else "")).replace("\n", "\\n")
 
 
+def _text(issue):
+    return str(issue.get("error_message") or issue.get("msg") or "").strip()
+
+
 def reasons(issues):
     """{reason: an example}. Lines from our script look like "idremap: REASON: PATH"."""
     found = {}
     for issue in issues:
-        text = str(issue.get("error_message") or issue.get("msg") or "").strip()
+        text = _text(issue)
         m = re.fullmatch(r"idremap: (.+?): (/.*)", text, re.DOTALL)
         if m:
             found.setdefault(m[1], m[2])
@@ -202,7 +231,7 @@ def reasons(issues):
             continue
         m = re.match(r"Command did not return result for (\d+) paths[^\[]*(?:\['([^']+)')?", text)
         if m:
-            found.setdefault(f"no answer for {plural(int(m[1]), 'path')}", m[2] or "")
+            found.setdefault(f"{NO_ANSWER} {plural(int(m[1]), 'path')}", m[2] or "")
         elif text and not text.startswith("idremap: "):
             found.setdefault(text.splitlines()[-1][:200], issue.get("path") or "")
     return found

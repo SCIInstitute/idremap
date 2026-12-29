@@ -13,6 +13,10 @@ for a host without root squash), or once in the settings with
 `verify_starfish`, `verify_hosts`, `verify_trees` and `verify_tree_host`.
 Places on the command line replace the ones in the settings.
 
+A tree on the disk that the host starts from is `NOT CHECKED`, because
+usually that means that the shared storage isn't mounted. If it really
+belongs there, name it with `--local-trees` or `verify_local_trees` as well.
+
 Right after a change, another host can still show the old owners or ACLs of
 shared storage from its NFS cache. If `--trees` finds something that you
 just changed, look again some minutes later. See [Changing owners by
@@ -62,7 +66,8 @@ idremap verify paths       --config idremap.toml --list before.list
 - It only looks at the paths in the list. Files made since then need a scan.
 - Paths that are gone are mentioned. If none of the paths in some place is
   there, or if only the disk of the host itself is there, the storage is
-  probably not mounted, and the exit status is 2.
+  probably not mounted, and the exit status is 2. For a list from `local
+  chown`, add `--local`: what isn't there any more was deleted.
 
 ## A report
 
@@ -98,4 +103,6 @@ If root ran some commands and you ran others, use the same `--records`
 directory for all of them. The report sees only one. Only the account that
 made a record can read it, because it has names from private directories, so
 then run `report` as root too. As root, idremap refuses a records directory
-where everybody can write, or that belongs to somebody else than you.
+that is a link, or that others could change or replace. That is one where
+the directory, or one above it, belongs to somebody other than you or root,
+or can be written by its group or by everybody.

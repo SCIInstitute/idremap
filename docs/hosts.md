@@ -107,6 +107,9 @@ idremap local chown --dry-run --config idremap.toml \
   `--become env:NAME` reads it from an environment variable, so it is never
   in a file.
 - `--skip web1:/dir` leaves a directory out on one host only.
+- With `--apply` and `--skip`, it first asks all hosts whether they have the
+  directories to skip. If no host has one of them, it is probably a typo,
+  and nothing is changed anywhere.
 - `--forks` sets how many hosts run at the same time (30), and
   `--connect-timeout` how long to wait for one (10 seconds).
 - **The slowest hosts start first**, because one that starts last holds up

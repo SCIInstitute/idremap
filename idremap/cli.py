@@ -19,7 +19,7 @@ from .bridge import look as look_at_bridge
 from .config import ID_SETS, TUNING, ConfigError, load_config
 from .fleet import (FleetError, done_before, host_times, install_on, job_key, matching, read_result, remember_done,
                     remember_times, run, silent_before)
-from .install import InstallError, install
+from .install import InstallError, install, unsafe
 from .jobs import Jobs, parts
 from .live import LookupFailed, live_id
 from .local import CONTAINERS, PROBE, WALKER, scan, summarize, summarize_containers, summarize_probe
@@ -29,7 +29,7 @@ from .ssh import ask_once
 from .starfish import Starfish, StarfishError, count_all, list_paths, no_folders, selection
 from .verify import (CLEAN, FOUND, NOT_KNOWN, VerifyError, history_key, ids_standing, look_at_paths, remember,
                      standing)
-from .walk import NO_SUCH_SKIP, parse_age
+from .walk import NO_SUCH_SKIP, TOO_NEW, parse_age
 from .words import plural, progress
 
 OK, FOUND_PROBLEMS, COULD_NOT_CHECK, INTERRUPTED = 0, 1, 2, 130
@@ -98,12 +98,13 @@ def _run(args):
 
 def _records(folder):
     """Root must not trust, or write to, records that somebody else could have put there."""
-    if os.geteuid() != 0 or not os.path.exists(folder):
+    if os.geteuid() != 0:
         return
-    st = os.stat(folder)
     ours = {0, int(os.environ.get("SUDO_UID") or 0)}
-    if st.st_mode & 0o002 or st.st_uid not in ours:
-        why = "others can write to it" if st.st_mode & 0o002 else f"it belongs to uid {st.st_uid}"
+    why = "it is a link" if os.path.islink(folder) else (
+        # Under the name that was given somebody could change a link, and under the real one a directory.
+        unsafe(os.path.abspath(folder), ours) or unsafe(os.path.realpath(folder), ours))
+    if why:
         raise Stop(f"the records directory {os.path.abspath(folder)} is not safe to use as root: {why}. Use --records "
                    "with a directory of your own")
 
@@ -324,6 +325,8 @@ def _verify_parser(areas, common):
     look.add_argument("--trees", dest="verify_trees", nargs="+", metavar="DIR",
                       help="directories on shared storage, as in tree chown")
     look.add_argument("--tree-host", dest="verify_tree_host", metavar="NAME", help="look at --trees on this host")
+    look.add_argument("--local-trees", dest="verify_local_trees", nargs="+", metavar="DIR", help="which of --trees really "
+                      "are on the disk that the host starts from. Any other tree there means that the storage isn't mounted")
     look.add_argument("--acls", dest="verify_acls", action="store_true", default=None,
                       help="look inside ACLs too, on the hosts and in the trees")
     look.add_argument("--wait", type=_positive, metavar="MINUTES", help="while a volume isn't clean, ask Starfish again "
@@ -352,6 +355,8 @@ def _verify_parser(areas, common):
     paths = actions.add_parser("paths", parents=[common], allow_abbrev=False, epilog=CHOWN_CODES,
                                help="look at the paths of a list on the disk itself, not in a catalog")
     paths.add_argument("--list", required=True, metavar="FILE", help="what --list-files wrote before the change")
+    paths.add_argument("--local", action="store_true", help="the list is from local chown on this host, so what isn't "
+                       "there any more was deleted, and no storage is missing")
     paths.set_defaults(run=verify_paths)
 
 
@@ -594,6 +599,9 @@ def local_chown(args, config):
         hosts.sort(key=lambda h: (h in silent, -times.get(h, float("inf"))))
         if any(h in times for h in hosts):
             progress("the slowest first, going by earlier runs")
+    check = hosts and config.skip and (args.apply or before)
+    if check:
+        _look_for_skips(before + hosts, job, config)
     # x: never write over an earlier list or record. Both are opened before anything changes.
     with open(args.list_files, "xb") if args.list_files else nullcontext() as out, \
             _record(config.records, f"local-{'acl' if args.acl else 'chown'}") if args.apply else nullcontext() as record:
@@ -601,7 +609,8 @@ def local_chown(args, config):
             _write_line(record, {"started": _now(), "command": sys.argv, "hosts": hosts, "job": job})
         if hosts:
             results = _scan_hosts(hosts, job, config, out, record)
-            _typos(results)
+            if not check:
+                _typos(results)
         else:
             summary = scan(job, _lister(out, ""))
         if record:
@@ -943,13 +952,13 @@ def sf_chown(args, config):
             print(f"record: {record.name}")
     if complete < len(results):
         return COULD_NOT_CHECK
-    return FOUND_PROBLEMS if not args.apply and any(r["entries"] for r in results.values()) else OK
+    return FOUND_PROBLEMS if any(r["too_new"] if args.apply else r["entries"] for r in results.values()) else OK
 
 
 def _apply(sf, config, results, known, ids, skips, ages, now, job, record):
     """Start the jobs for every volume that could be counted, and add to the results what came of them."""
     for r in results.values():
-        r.update(jobs=[], done=0, failed=0)
+        r.update(jobs=[], done=0, failed=0, too_new=0)
         if not r["complete"]:
             r["problems"].append("nothing was started")
     todo = {v: r for v, r in results.items() if r["complete"] and r["entries"]}
@@ -979,6 +988,8 @@ def _print_volume(volume, r, entries):
           f"{plural(t['links'], 'link')}, {t['other']:,} other)")
     for problem in r["problems"]:
         print(f"  PROBLEM: {problem}")
+    if r.get("too_new"):
+        print(f"  {r['too_new']:,} {TOO_NEW}")
     for j in r.get("jobs", []) if words.level > 0 else []:
         print(f"  job {j['id']} ({j['state']}): {j['done']:,} done, {j['failed']:,} failed")
     if r["catalog"] and r["catalog"]["date"]:
@@ -1019,7 +1030,7 @@ def verify_run(args, config):
             if both:
                 progress(f"tree {tree}: {both[action]}")
             found, why = _dry_run(tree_chown, config, "tree", action, "--roots", tree, *there)
-            _add_places(places, {f"tree {tree}": _place(found) if found else _unknown(why)})
+            _add_places(places, {f"tree {tree}": _tree_place(found, tree, config) if found else _unknown(why)})
 
     until = time.time() + 60 * (args.wait or 0)
     while args.wait and (late := [p for p, s in places.items() if p.split()[0] in ("volume", "Starfish")
@@ -1075,8 +1086,8 @@ def _add_places(places, more):
         places[p] = s
     # A look that didn't start says nothing about any host, whatever the other one found.
     for p, s in places.items() if "hosts" in places else ():
-        if p.startswith("host ") and s["state"] == CLEAN:
-            s.update(state=NOT_KNOWN, complete=False, problems=[*s["problems"], *places["hosts"]["problems"]])
+        if p.startswith("host ") and s["complete"]:
+            s.update(state=NOT_KNOWN if s["state"] == CLEAN else s["state"], complete=False, problems=[*s["problems"], *places["hosts"]["problems"]])
 
 
 def _acls_not_checked(config, volumes=False):
@@ -1130,6 +1141,16 @@ def _place(s):
     return {"state": FOUND if s["entries"] else CLEAN if s["complete"] else NOT_KNOWN, "complete": s["complete"],
             "entries": s["entries"], "acls": s["entries"] if s["acl"] else 0, "uid": s["uid"], "gid": s["gid"],
             "problems": problems, "seen": int(time.time())}
+
+
+def _tree_place(s, tree, config):
+    """An empty directory where the storage should be mounted looks clean, and it is on the disk of the host itself."""
+    p = _place(s)
+    if any(w.get("host_disk") for w in s["walked"]) and os.path.abspath(tree) not in {
+            os.path.abspath(t) for t in config.verify_local_trees or []}:
+        p.update(state=NOT_KNOWN if p["state"] == CLEAN else p["state"], complete=False,
+                 problems=[*p["problems"], f"{HOST_DISK_HINT} If it belongs there: --local-trees"])
+    return p
 
 
 def _print_places(places, maps):
@@ -1406,7 +1427,8 @@ def _run_lines(runs, every=False):
 
 def verify_paths(args, config):
     maps = _maps(args, config)
-    r = look_at_paths(args.list, {kind: {old for old, new, _ in found if old != new} for kind, found in maps.items()})
+    r = look_at_paths(args.list, {kind: {old for old, new, _ in found if old != new} for kind, found in maps.items()},
+                      local=args.local)
     complete = not r["errors"] and not r["not_there"]
     not_checked = _not_checked(maps, config)
     if args.json:
@@ -1435,6 +1457,22 @@ def _exit_status(summaries, applied):
         return COULD_NOT_CHECK
     left = sum(s["too_new"] + (0 if applied else s["entries"]) for s in summaries)
     return FOUND_PROBLEMS if left else OK
+
+
+def _look_for_skips(hosts, job, config):
+    """Before the first change: is there a directory to skip that no host has? Also ask the hosts that are done already,
+    because it can be one of theirs."""
+    if config.become == "ask":
+        ask_once()
+    progress("looking for the directories to skip first")
+    results = _scan_hosts(hosts, {**job, "only_skips": True, "apply": False, "list": False}, config, None, None)
+    _typos(results)
+    typos = sorted({n["path"] for s in results.values() for n in s["not_walked"] if n["problem"]})
+    if typos:
+        silent = sorted(h for h, s in results.items() if s["host"] is None)
+        raise Stop(f"nothing was changed: {', '.join(typos)} should be skipped and doesn't exist. Is it a typo? Correct "
+                   "or remove it. If only one host has it, write HOST:DIR"
+                   + (f". No answer from {' '.join(silent)}" if silent else ""))
 
 
 def _typos(results):
@@ -1592,6 +1630,9 @@ def _print_host(host, s, applied):
         print(f"    {len(s['not_restored']):,} changed but lost setuid, setgid or capabilities: see the record")
 
 
+HOST_DISK_HINT = "this is on the disk of the host itself. Is the shared storage mounted?"
+
+
 def _notes(w):
     """What is no error, but good to know before or after a change."""
     notes = []
@@ -1602,7 +1643,7 @@ def _notes(w):
         notes.append(f"{plural(w['vanished_folders'], 'directory', 'directories')} went away during the walk. If they were "
                      "renamed, the next run finds them")
     if w.get("host_disk"):
-        notes.append("this is on the disk of the host itself. Is the shared storage mounted?")
+        notes.append(HOST_DISK_HINT)
     return notes
 
 

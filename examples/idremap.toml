@@ -66,6 +66,7 @@ allow_merge = false
 # verify_hosts = "servers"                # like --hosts
 # verify_trees = ["/shared/projects"]     # like --roots of "tree chown"
 # verify_tree_host = "fileserver1"        # look at them there. Default: on this host
+# verify_local_trees = ["/srv/export"]    # which of them really are on the disk that the host starts from
 # verify_days = 7                         # clean on this many days before "verify status" is happy
 # verify_acls = true                      # look inside ACLs too, on the hosts and in the trees
 

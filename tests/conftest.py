@@ -15,7 +15,8 @@ def idremap(tmp_path):
     """Run the real command with the given maps, away from any settings of the person testing."""
     def _run(*args, uid=None, gid=None, **extra):
         env = {k: v for k, v in os.environ.items() if not k.startswith("IDREMAP_")}
-        env.update(PYTHONPATH=str(ROOT), **extra)
+        # The pretend shared storage of the tests is on the disk of this machine.
+        env.update({"PYTHONPATH": str(ROOT), "IDREMAP_VERIFY_LOCAL_TREES": f"{tmp_path}/shared,{tmp_path}/tree", **extra})
         args = [str(a) for a in args]
         for kind, text in (("uid", uid), ("gid", gid)):
             if text is not None:

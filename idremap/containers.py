@@ -137,10 +137,10 @@ class Files:
             self.not_checked(path, _reason(e))
             return
         if len(text) == BIGGEST:
-            self.not_checked(path, "very long, so only the first part was looked at", problem=False)
+            self.not_checked(path, "very long, so only the first part was looked at")
         long = sum(len(line) > LONG for line in text.splitlines())
         if long:
-            self.not_checked(path, f"{long} of its lines {'is' if long == 1 else 'are'} very long and left out", problem=False)
+            self.not_checked(path, f"{long} of its lines {'is' if long == 1 else 'are'} very long and left out")
         uses, variables = in_text(text, self.wanted)
         if uses:
             emit("file", path=path, uses=uses)
@@ -152,11 +152,15 @@ class Files:
     @staticmethod
     def _read(path, missing=None):
         try:
-            # O_NONBLOCK: opening a pipe waits until somebody writes to it.
-            with open(os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY), errors="replace") as f:
-                if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+            # Only opening a device can already do something, and opening a pipe waits. So first look at what it is.
+            there = os.open(path, os.O_PATH)
+            try:
+                if not stat.S_ISREG(os.fstat(there).st_mode):
                     raise OSError(errno.EINVAL, "not a regular file")
-                return f.read(BIGGEST)
+                with open(f"/proc/self/fd/{there}", errors="replace") as f:
+                    return f.read(BIGGEST)
+            finally:
+                os.close(there)
         except FileNotFoundError:
             if missing is None:
                 raise

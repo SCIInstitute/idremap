@@ -222,7 +222,7 @@ def test_workers_are_never_started_next_to_a_thread(tree):
 def test_a_mount_that_goes_away_before_its_turn_does_not_stop_the_rest(monkeypatch, capsys, tmp_path):
     (tmp_path / "stays").mkdir()
     gone, stays = str(tmp_path / "gone"), str(tmp_path / "stays")
-    monkeypatch.setattr(walk, "plan_mounts", lambda text, containers: ([gone, stays], []))
+    monkeypatch.setattr(walk, "plan_mounts", lambda *_: ([gone, stays], []))
     monkeypatch.setattr(walk, "set_priority", lambda job: None)
     for name in ("passwd", "group"):
         (tmp_path / name).write_text("")
@@ -252,7 +252,8 @@ def test_local_disks_that_should_be_mounted_and_are_not():
     mounts = "30 1 8:1 / / rw - ext4 /dev/sda1 rw\n31 30 0:9 / /waiting rw - autofs systemd-1 rw\n"
     missing = walk.missing_mounts(FSTAB, mounts)
     assert {path: problem for path, _, problem in missing} == {
-        "/data": True, "/with space": True, "/usb": False, "/stick": True, "/waiting": True}
+        "/data": True, "/with space": True, "/usb": False, "/stick": True, "/waiting": True,
+        "/a": True}                          # a bind mount of something that isn't there either
     everything = mounts + "32 30 8:2 / /data rw - xfs /dev/sdb1 rw\n"
     assert "/data" not in [path for path, _, _ in walk.missing_mounts(FSTAB, everything)]
 
