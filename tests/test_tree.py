@@ -84,9 +84,7 @@ def test_another_filesystem_inside_is_not_complete(run, tree, tmp_path):
 
 def test_a_filesystem_that_appears_when_it_is_opened(tree, monkeypatch):
     # NFS mounts an export inside another one at the moment somebody looks into it.
-    real = os.stat
-    monkeypatch.setattr(os, "stat", lambda p, *a, **k: os.stat_result((0, 0, 1, *[0] * 7))
-                        if str(p) == str(tree / "sub") else real(p, *a, **k))
+    monkeypatch.setattr(os, "fstat", lambda fd: os.stat_result((0, 0, 1, *[0] * 7)))
     w = walk.Walk.__new__(walk.Walk)
     w.tree, w.device, w.leave_out, w.snapshots = True, os.lstat(tree).st_dev, set(), ()
     w.stop = walk.fork.Event()
@@ -120,8 +118,10 @@ def test_local_accounts_only_matter_on_local_disks(run, tree, tmp_path, fstype, 
 def test_snapshots_are_left_out_and_named(cli, tree):
     (tree / "sub/snaps").mkdir()        # some servers have a hidden .snapshot everywhere, so not that name
     (tree / "sub/snaps/file").write_text("x")
+    # Not a real one, so it is left out, but not without a warning.
     r = cli("--dry-run", "--roots", tree, "--snapshot-dirs", "old,snaps")
-    assert r.returncode == 1 and "4 entries would change" in r.stdout and "sub/snaps: not walked" in r.stdout
+    assert r.returncode == 2 and "4 entries would change" in r.stdout and "PROBLEM" in r.stdout
+    assert "sub/snaps: not walked" in r.stdout and "somebody may have made it" in r.stdout
     r = cli("--dry-run", "--roots", tree)
     assert "6 entries would change" in r.stdout
 

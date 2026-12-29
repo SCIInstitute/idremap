@@ -26,10 +26,10 @@ from .local import CONTAINERS, PROBE, WALKER, scan, summarize, summarize_contain
 from .maps import DEFAULT_VALID, MapError, load_map
 from .report import DONE, read_runs
 from .ssh import ask_once
-from .starfish import Starfish, StarfishError, count_all, list_paths, selection
+from .starfish import Starfish, StarfishError, count_all, list_paths, no_folders, selection
 from .verify import (CLEAN, FOUND, NOT_KNOWN, VerifyError, history_key, ids_standing, look_at_paths, remember,
                      standing)
-from .walk import parse_age
+from .walk import NO_SUCH_SKIP, parse_age
 from .words import plural, progress
 
 OK, FOUND_PROBLEMS, COULD_NOT_CHECK, INTERRUPTED = 0, 1, 2, 130
@@ -49,6 +49,16 @@ class Stop(Exception):
 def main(argv=None):
     """Returns the exit status. Whatever goes wrong here is COULD_NOT_CHECK: Python itself would exit with 1 after a
     crash, and that means that something was found."""
+    before = sys.stdout, sys.stderr, os.umask(0o077)      # records and lists have names from private directories
+    sys.stdout, sys.stderr = words.Visible(sys.stdout), words.Visible(sys.stderr)
+    try:
+        return _main(argv)
+    finally:
+        sys.stdout, sys.stderr = before[:2]
+        os.umask(before[2])
+
+
+def _main(argv):
     args = _parser().parse_args(argv)
     words.level = args.verbose - args.quiet
     try:
@@ -78,11 +88,24 @@ def _run(args):
         config = load_config(vars(args), os.environ)
         if not (config.uid_map or config.gid_map):
             raise Stop("no id map given: use --uid-map, --gid-map or a config file")
+        _records(config.records)
         return args.run(args, config)
     except (Stop, ConfigError, FleetError, InstallError, LookupFailed, MapError, StarfishError,
             VerifyError) as e:
         print(f"idremap: {e}", file=sys.stderr)
         return COULD_NOT_CHECK
+
+
+def _records(folder):
+    """Root must not trust, or write to, records that somebody else could have put there."""
+    if os.geteuid() != 0 or not os.path.exists(folder):
+        return
+    st = os.stat(folder)
+    ours = {0, int(os.environ.get("SUDO_UID") or 0)}
+    if st.st_mode & 0o002 or st.st_uid not in ours:
+        why = "others can write to it" if st.st_mode & 0o002 else f"it belongs to uid {st.st_uid}"
+        raise Stop(f"the records directory {os.path.abspath(folder)} is not safe to use as root: {why}. Use --records "
+                   "with a directory of your own")
 
 
 def _parser():
@@ -171,6 +194,8 @@ def _parser():
                          help="leave these directories out")
     volumes.add_argument("--max-catalog-age", type=_positive, metavar="DAYS",
                          help="don't trust a volume whose last full scan is older (default 8)")
+    volumes.add_argument("--max-backlog", type=_positive, metavar="N", help="don't trust a volume with more changes than "
+                         "this still being loaded by the accelerator (default 10000)")
     volumes.add_argument("--queries", type=_positive, metavar="N",
                          help="how many questions to ask Starfish at the same time (default 8)")
     volumes.add_argument("--timeout", type=_positive, metavar="SECONDS",
@@ -274,6 +299,8 @@ def _parser():
     page.add_argument("--records", metavar="DIR", help="where the other commands wrote their records")
     page.add_argument("--exclude-hosts", metavar="A,B", help="leave out what verify said about these hosts, such as "
                       "ones that are gone")
+    page.add_argument("--exclude-places", nargs="+", metavar="PLACE", help="leave out these places too, written as here, "
+                      "such as 'tree /shared/typo'")
     page.set_defaults(run=report, users=None, groups=None)
 
     for p in aged:
@@ -318,6 +345,8 @@ def _verify_parser(areas, common):
                         help="only the runs that looked inside ACLs too")
     status.add_argument("--records", metavar="DIR", help="where verify run remembered it")
     status.add_argument("--exclude-hosts", metavar="A,B", help="don't show these hosts, such as ones that are gone")
+    status.add_argument("--exclude-places", nargs="+", metavar="PLACE", help="don't show these places, written as in the "
+                        "output, such as 'tree /shared/typo'")
     status.set_defaults(run=verify_status)
 
     paths = actions.add_parser("paths", parents=[common], allow_abbrev=False, epilog=CHOWN_CODES,
@@ -572,6 +601,7 @@ def local_chown(args, config):
             _write_line(record, {"started": _now(), "command": sys.argv, "hosts": hosts, "job": job})
         if hosts:
             results = _scan_hosts(hosts, job, config, out, record)
+            _typos(results)
         else:
             summary = scan(job, _lister(out, ""))
         if record:
@@ -704,11 +734,14 @@ def _report_active(results, ids, not_checked, as_json=False):
     active = {key: {h: u for h, u in hosts.items() if u["processes"] or u["sessions"]} for key, hosts in uses.items()}
     active = {key: hosts for key, hosts in active.items() if hosts}
     complete = all(s["complete"] for s in results.values())
-    rest = {kind: [n for old, n in sorted(names.items()) if (kind, old) not in active] for kind, names in ids.items()}
+    # By name, because --users and --groups take names, and one name can have several old ids.
+    busy = {(kind, ids[kind][old]) for kind, old in active}
+    rest = {kind: list(dict.fromkeys(n for _, n in sorted(names.items()) if (kind, n) not in busy))
+            for kind, names in ids.items()}
     status = COULD_NOT_CHECK if not complete else FOUND_PROBLEMS if active else OK
     if as_json:
         print(json.dumps({"complete": complete, "hosts": results, "not_checked": not_checked,
-                          "active": {kind: [n for old, n in sorted(names.items()) if (kind, old) in active]
+                          "active": {kind: list(dict.fromkeys(n for old, n in sorted(names.items()) if (kind, old) in active))
                                      for kind, names in ids.items()},
                           "not_active": rest if complete else {}}, indent=2))
         return status
@@ -795,7 +828,7 @@ def tree_chown(args, config):
     if any(os.path.abspath(r) == "/" for r in args.roots):
         raise Stop("--roots / is the whole host. Name the directories on shared storage")
     chosen = _chosen(args, config)
-    hosts = matching(args.host, config) if args.host else None
+    hosts = matching(args.host, config, exclude=False) if args.host else None
     if hosts and len(hosts) != 1:
         raise Stop(f"--host needs one host, and {args.host} is {len(hosts)}: {' '.join(hosts)}")
     job = {kind: {str(e.old): [e.new, e.name] for e in entries if e.old != e.new} for kind, entries in chosen.items()}
@@ -839,10 +872,11 @@ def sf_chown(args, config):
     skips = {}
     for text in config.volume_skip or []:
         volume, colon, path = text.partition(":")
-        path = path.strip("/")
+        path = re.sub("/+", "/", path.strip("/"))
         if not colon or not path or volume not in known or {"", ".", ".."} & set(path.split("/")):
             raise Stop(f"--skip needs VOLUME:DIR with a volume that Starfish has, not {text!r}")
-        skips.setdefault(volume, []).append(path)
+        if path not in skips.setdefault(volume, []):
+            skips[volume].append(path)
 
     ages = {"mtime": args.mtime, "atime": args.atime}
     now = int(time.time())
@@ -855,11 +889,12 @@ def sf_chown(args, config):
         if not re.fullmatch(r"(/[A-Za-z0-9._-]+)+", config.python):
             raise Stop(f"--python: expected a full path without spaces, not {config.python!r}")
     with open(args.list_files, "xb") if args.list_files else nullcontext() as out:
-        results = count_all(sf, chosen, ids, skips, ages, config.max_catalog_age, now)
+        results = count_all(sf, chosen, ids, skips, ages, config.max_catalog_age, now, config.max_backlog)
         for volume, r in results.items() if out else ():
             skip, listed = skips.get(volume, []), 0
             for filters, _ in parts(r["pairs"], ids):
-                found = list_paths(sf, volume, known[volume], filters, selection(skip, ages, now), skip)
+                found = list_paths(sf, volume, known[volume], filters,
+                                   [*selection(skip, ages, now), *no_folders(ages)], skip)
                 out.writelines(path + b"\0" for path in found)
                 listed += len(found)
             if listed < r["entries"]:
@@ -891,7 +926,8 @@ def sf_chown(args, config):
         for field, what in (("mtime", "changed"), ("atime", "read")):
             if ages[field]:
                 sign, days = parse_age(ages[field])
-                print(f"only entries last {what} {'more' if sign == '+' else 'less'} than {plural(days, 'day')} ago")
+                print(f"only entries last {what} {'more' if sign == '+' else 'less'} than {plural(days, 'day')} ago, and no "
+                      "directories: those wait for a run without an age")
         for volume, r in sorted(results.items()):
             if words.level >= 0 or not r["complete"]:
                 _print_volume(volume, r, entries)
@@ -921,7 +957,7 @@ def _apply(sf, config, results, known, ids, skips, ages, now, job, record):
         return
     name = os.path.basename(record.name).split("Z")[0].replace(".", "-")
     if config.agent_hosts:
-        hosts = matching(config.agent_hosts, config)
+        hosts = matching(config.agent_hosts, config, exclude=False)
         short = {h.split(".")[0] for h in hosts}
         agents = {re.sub(r"^\w+://|:\d+$", "", a) for v in todo for a in known[v]}
         missing = sorted(a for a in agents if a.split(".")[0] not in short)
@@ -963,7 +999,7 @@ def verify_run(args, config):
     if not (config.verify_hosts or config.verify_starfish or config.verify_trees):
         raise Stop("nowhere to look: use --starfish, --hosts or --trees, or verify_starfish, verify_hosts and "
                    "verify_trees in the settings")
-    if config.become == "ask" and (config.verify_hosts or config.verify_tree_host):       # ask once, not for each part
+    if config.become == "ask" and (config.verify_hosts or config.verify_trees and config.verify_tree_host):      # once, not for each part
         ask_once()
     remember(config.records, "", [], 0)      # better to know now than after an hour that this can't be written
 
@@ -1037,6 +1073,10 @@ def _add_places(places, more):
                     for kind in WORD},
                  "problems": list(dict.fromkeys(first["problems"] + s["problems"]))}
         places[p] = s
+    # A look that didn't start says nothing about any host, whatever the other one found.
+    for p, s in places.items() if "hosts" in places else ():
+        if p.startswith("host ") and s["state"] == CLEAN:
+            s.update(state=NOT_KNOWN, complete=False, problems=[*s["problems"], *places["hosts"]["problems"]])
 
 
 def _acls_not_checked(config, volumes=False):
@@ -1066,7 +1106,7 @@ def _verify_volumes(config, again=False):
     for volume, r in found["volumes"].items():
         date = r["catalog"] and r["catalog"]["date"]
         places[f"volume {volume}"] = {
-            "state": NOT_KNOWN if not r["complete"] else FOUND if r["entries"] else CLEAN, "complete": r["complete"],
+            "state": FOUND if r["entries"] else CLEAN if r["complete"] else NOT_KNOWN, "complete": r["complete"],
             "entries": r["entries"], "uid": r["uid"], "gid": r["gid"], "problems": r["problems"],
             "seen": int(datetime.fromisoformat(date).timestamp() if date else time.time())}
     if found["not_looked_at"] and not again:
@@ -1140,8 +1180,8 @@ def _look_back(args, config, asked=None):
     key = history_key(maps, config)
     places = standing(config.records, key)
     looked_at = set(places)
-    gone = set((config.exclude_hosts or "").split(","))
-    places = {p: s for p, s in places.items() if p.removeprefix("host ") not in gone or not p.startswith("host ")}
+    gone = {f"host {h}" for h in _left_out(config)} | set(getattr(args, "exclude_places", None) or ())
+    places = {p: s for p, s in places.items() if p not in gone}
     names = {kind: {e.old: e.name for e in found if e.old != e.new} for kind, found in asked.items()} if asked else \
         {kind: {old: name for old, new, name in found if old != new} for kind, found in maps.items()}
     ids = ids_standing(config.records, key, [(kind, old) for kind in names for old in names[kind]],
@@ -1149,6 +1189,10 @@ def _look_back(args, config, asked=None):
     never = {p for p, s in places.items() if s["state"] == NOT_KNOWN and not s["days"]}
     enough = {p for p, s in places.items() if s["days"] >= days and s["state"] != FOUND}
     return maps, places, names, ids, never, enough
+
+
+def _left_out(config):
+    return {h.removeprefix("!") for h in re.split(r"[,:\s]+", config.exclude_hosts or "") if h}
 
 
 def _ids_json(names, ids):
@@ -1228,19 +1272,37 @@ def report(args, config):
                    "their records")
     maps, places, names, ids, never, enough = _look_back(args, config)
     runs, others, unreadable = read_runs(config.records, maps)
-    looked = max((s["looked"] for s in places.values()), default=0)
-    changes = [r for r in runs + [o for o in others if o["went_back"]] if r["changed"] or not r["finished"]]
-    since = [r for r in changes if (r["finished"] or r["started"]) > looked] if places else []
+    left_out = {f"host {h}" for h in _left_out(config)} | set(args.exclude_places or ())
+    since = {}                               # {place that a run changed, or could not finish: the files of those runs}
+    for r in runs + [o for o in others if o["went_back"]] if places else ():
+        for p in r["touched"]:
+            if p not in left_out and (r["finished"] or r["started"]) > _last_look(places, p):
+                since.setdefault(p, []).append(r["file"])
     good = bool(places) and len(enough) == len(places) and not since and not unreadable
     not_checked = _not_checked(maps, config)
     if args.json:
         print(json.dumps({"days": config.verify_days, "enough": good, "runs": runs, "other_runs": others,
-                          "unreadable": unreadable, "changed_since_last_look": [r["file"] for r in since],
+                          "unreadable": unreadable, "changed_since_last_look": since,
                           "places": places, "ids": _ids_json(names, ids) if places else {},
                           "not_checked": not_checked}, indent=2))
     else:
         print("\n".join(_page(config, runs, others, unreadable, since, places, names, ids, enough, not_checked)))
     return OK if good else COULD_NOT_CHECK if never or since or unreadable or not places else FOUND_PROBLEMS
+
+
+def _last_look(places, changed):
+    """When verify run last got an answer for this place, or for a tree around it. Hosts by their short name, because
+    a run without --hosts only knows what the host calls itself."""
+    kind, name = changed.split(" ", 1)
+
+    def covers(p):
+        other = p.partition(" ")[2]
+        if not p.startswith(kind + " "):
+            return False
+        if kind == "host":
+            return other.split(".")[0] == name.split(".")[0]
+        return other == name or kind == "tree" and name.startswith(other.rstrip("/") + "/")
+    return max((s["known"] for p, s in places.items() if covers(p)), default=0)
 
 
 def _headline(places, enough, since, days):
@@ -1255,6 +1317,9 @@ def _headline(places, enough, since, days):
         result = f"Not finished: {dirty} of {total} had entries on old ids the last time."
         if unknown:
             result += f" {unknown:,} could not be checked."
+    elif since:
+        return (f"NOT KNOWN for {_some(sorted(since))}: something was changed there, or a change did not finish, and "
+                "nobody has looked since. Run verify run again.")
     elif len(enough) == len(places):
         result = f"Nothing is left on old ids, and every place was clean on {plural(days, 'day')} or more."
         if unknown:
@@ -1350,15 +1415,16 @@ def verify_paths(args, config):
         for kind, why in not_checked.items():
             print(f"{WORD[kind]}: NOT CHECKED, {why}")
         for e in r["examples"]:
-            print(f"on an old id: {e['path']} (uid {e['uid']}, gid {e['gid']})")
+            print(f"on an old id: {words.one_line(e['path'])} (uid {e['uid']}, gid {e['gid']})")
         if r["on_old_ids"] > len(r["examples"]):
             print(f"and {r['on_old_ids'] - len(r['examples']):,} more")
         for why, (count, example) in r["errors"].items():
-            print(f"PROBLEM: can't look at {plural(count, 'path')}: {why}, for example {example}")
+            print(f"PROBLEM: can't look at {plural(count, 'path')}: {why}, for example "
+                  + words.one_line(example))
         for start in r["not_there"]:
-            print(f"PROBLEM: none of the paths in {start} is there. Is it mounted here?")
+            print(f"PROBLEM: none of the paths in {words.one_line(start)} is there. Is it mounted here?")
         print(f"{r['looked_at']:,} of {plural(r['paths'], 'path')} looked at, {r['on_old_ids']:,} on old ids"
-              + (f", {plural(r['gone'], 'is', 'are')} gone, such as {r['gone_examples'][0]}" if r["gone"] else ""))
+              + (f", {plural(r['gone'], 'is', 'are')} gone, such as {words.one_line(r['gone_examples'][0])}" if r["gone"] else ""))
     if not complete:
         return COULD_NOT_CHECK
     return FOUND_PROBLEMS if r["on_old_ids"] else OK
@@ -1371,8 +1437,25 @@ def _exit_status(summaries, applied):
     return FOUND_PROBLEMS if left else OK
 
 
+def _typos(results):
+    """A directory to skip that only some hosts have is normal. If no host has it, it is probably misspelled, and the one
+    that was meant was not left out."""
+    answers = [s for s in results.values() if s["host"]]
+    nowhere = [{n["path"] for n in s["not_walked"] if n["why"] == NO_SUCH_SKIP} for s in answers]
+    for path in set.intersection(*nowhere) if nowhere else ():
+        for s in answers:
+            s["complete"] = False
+            for n in s["not_walked"]:
+                n["problem"] |= n["path"] == path and n["why"] == NO_SUCH_SKIP
+
+
 def _lister(out, host):
-    return (lambda e: out.write(os.fsencode(host + e["path"]) + b"\0")) if out else None
+    def put(e):
+        # What a host says must not be able to add files of another one to the list.
+        if not e["path"].startswith("/") or "\0" in e["path"]:
+            raise ValueError(f"not a full path: {e['path']!r}")
+        out.write(os.fsencode(host + e["path"]) + b"\0")
+    return put if out else None
 
 
 def _scan_hosts(hosts, job, config, out, record, script=WALKER, add_up=summarize, name_host=True):
@@ -1502,8 +1585,25 @@ def _print_host(host, s, applied):
     for n in s["not_walked"]:
         if n["problem"]:
             print(f"    {n['path']}: not walked, {n['why']}")
+    for w in s["walked"]:
+        for note in _notes(w):
+            print(f"    {note}")
     if s["not_restored"]:
         print(f"    {len(s['not_restored']):,} changed but lost setuid, setgid or capabilities: see the record")
+
+
+def _notes(w):
+    """What is no error, but good to know before or after a change."""
+    notes = []
+    if w["match"].get("special"):
+        notes.append(f"{plural(w['match']['special'], 'file runs', 'files run')} as the owner or group (setuid, setgid), "
+                     "and will run as the new one. Look at them first: " + ", ".join(w["match"]["special_examples"]))
+    if w.get("vanished_folders"):
+        notes.append(f"{plural(w['vanished_folders'], 'directory', 'directories')} went away during the walk. If they were "
+                     "renamed, the next run finds them")
+    if w.get("host_disk"):
+        notes.append("this is on the disk of the host itself. Is the shared storage mounted?")
+    return notes
 
 
 def _now():
@@ -1546,6 +1646,8 @@ def _print_scan(s, not_checked, entries, applied, host="this host"):
             print(f"    error: {example}")
         if w["errors"] > len(w["error_examples"]):
             print(f"    and {w['errors'] - len(w['error_examples']):,} more")
+        for note in _notes(w):
+            print(f"    {note}")
     for n in s["not_walked"]:
         if quiet and not n["problem"]:
             continue

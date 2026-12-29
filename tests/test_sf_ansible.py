@@ -33,7 +33,7 @@ def test_through_ansible(over_ansible):
     with tempfile.TemporaryDirectory() as folder:
         r = over_ansible(*args, *HOST, data=data, TMPDIR=folder)
         assert os.listdir(folder) == []
-    assert r.stderr == "" and volumes(r)["data"]["entries"] == 9 and volumes(r)["data"]["complete"] is True
+    assert r.stderr == "" and volumes(r)["data"]["entries"] == 6 and volumes(r)["data"]["complete"] is True
 
 
 def test_a_name_that_ansible_would_fill_in_is_refused(over_ansible):

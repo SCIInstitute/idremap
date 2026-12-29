@@ -12,7 +12,7 @@ Everything can start from one admin host:
 | `tree chown`, `tree acl` | a host that mounts the storage without root squash, as root | `--host` |
 | `sf chown` | the Starfish server, or any host that can reach it | `--sf-host`, and `--agent-hosts` or a shared `--agent-dir` |
 | `container check` | the host with the containers, as root | `--hosts` |
-| `verify run` | the admin host | `--sf-host`, `--hosts`, `--tree-host` |
+| `verify run` | the admin host | `sf_host` in the settings, `--hosts`, `--tree-host` |
 | `verify status`, `report` | any host with the maps and the records | |
 | `verify paths` | a host that mounts the storage without root squash, as root | run it there |
 
@@ -33,9 +33,9 @@ Results go to stdout. Progress, warnings and errors go to stderr.
 | 2 | Not known: it could not check everything, something failed, or the command was wrong. Never take this for "clean" |
 | 130 | Interrupted with Ctrl-C before there was anything to report |
 
-After Ctrl-C during a scan or change of this host's files, the workers
-finish the directory they are in, so no file is left half done. The run then
-reports what it did until then, with status 2.
+After Ctrl-C, `kill` or a lost connection during a scan or change of this
+host's files, the workers finish the directory they are in, so no file is
+left half done. The run then reports what it did until then, with status 2.
 
 ## Settings
 
@@ -49,8 +49,9 @@ What a site sets once can go in the config file: the maps, the allowed ids,
 `tree_skip` and `snapshot_dirs`. So can `inventory`, `exclude_hosts`,
 `forks`, `connect_timeout`, `python` and `become`, and for Starfish
 `sf_host`, `sf_via`, `sf_command`, `volumes`, `volume_skip` (`--skip` of
-`sf chown`), `max_catalog_age`, `queries`, `agent_dir`, `agent_hosts`,
-`workers_per_agent`, `volume_workers`, `batch_size` and `poll`.
+`sf chown`), `max_catalog_age`, `max_backlog`, `queries`, `agent_dir`,
+`agent_hosts`, `workers_per_agent`, `volume_workers`, `batch_size` and
+`poll`.
 
 What narrows a single run is only a flag, so that a forgotten line in a file
 can't quietly leave files out: `--hosts`, `--roots`, `--users`, `--groups`,

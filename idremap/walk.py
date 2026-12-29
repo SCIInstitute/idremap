@@ -29,6 +29,7 @@ With --batch FILE it does something else: it is the command of a Starfish job, a
 """
 import contextlib
 import errno
+import functools
 import json
 import multiprocessing
 import os
@@ -51,10 +52,18 @@ VIRTUAL = {"proc", "sysfs", "devtmpfs", "devpts", "cgroup", "cgroup2", "mqueue",
 EXAMPLES = 20
 MANY_LINKS = 100_000         # each worker remembers this many files with several names, to count each file once
 CAPABILITIES = "security.capability"
+HOST_DISK = "/"
+TOO_NEW = "left because of its age"
+CONTAINER_STORAGE = ("/var/lib/docker", "/var/lib/containers", "/var/lib/containerd", "/var/lib/rancher",
+                     "/var/lib/kubelet", "/var/lib/lxc", "/var/lib/lxd", "/var/lib/incus", "/var/lib/nerdctl",
+                     "/var/snap/docker", "/var/snap/lxd")
 ACLS = ("system.posix_acl_access", "system.posix_acl_default")     # the second one is what new files in it will get
 ACL_KINDS = {0x02: "uid", 0x08: "gid"}       # entries for a named user or group. The others hold no id
 OTHER_MOUNT = "another filesystem is mounted here: add it to --roots or --skip"
 NEW_MOUNT = "mounted while this was running, so it was not walked: run it again"
+NO_SUCH_SKIP = "to be skipped, but it doesn't exist here: is it a typo? Correct or remove it"
+MAYBE_NOT_SNAPSHOTS = ("called like a directory of snapshots, but somebody may have made it. Not walked: look at it, and "
+                       "give it to --skip, or use --snapshot-dirs without this name")
 SUBVOLUME = ("on another filesystem, but not a mount (a btrfs subvolume?). Not walked: give it to --roots in a run of its "
              "own, and to --skip in this one")
 
@@ -94,6 +103,10 @@ class Rules:
         return self.uid.get(st.st_uid), self.gid.get(st.st_gid)
 
     def age_fits(self, st):
+        # A directory looks old when nothing was added to it, also if people work in the files below it every day. With
+        # a new owner they could no longer get in. So with an age, directories wait for the run without one.
+        if self.ages and stat.S_ISDIR(st.st_mode):
+            return False
         # Never by ctime: changing the owner changes it.
         return all(getattr(st, field) < cutoff if sign == "+" else getattr(st, field) > cutoff
                    for field, sign, cutoff in self.ages)
@@ -110,12 +123,34 @@ def local_names(path):
     return names
 
 
-def usable_ids(kind, id_map, names):
+def container_ids(path):
+    """[(owner, first id, last id)] from /etc/subuid or /etc/subgid. In a container of their own, these people can act
+    as any id in their range."""
+    ranges = []
+    try:
+        with open(path, errors="replace") as f:
+            for line in f:
+                owner, _, rest = line.strip().partition(":")
+                first, _, count = rest.partition(":")
+                if first.isdigit() and count.isdigit() and int(count):
+                    ranges.append((owner, int(first), int(first) + int(count) - 1))
+    except FileNotFoundError:
+        pass
+    return ranges
+
+
+def usable_ids(kind, id_map, names, ranges=()):
     """Drop ids that mean a different, local account on this host. Return {old: new}."""
     usable = {}
     for old, (new, name) in id_map.items():
         old = int(old)
-        if old in names and name not in names[old]:
+        taken = [(owner, which) for owner, first, last in ranges for which, number in (("old", old), ("new", new))
+                 if first <= number <= last]
+        if taken:
+            local, which = taken[0]
+            problem = True
+            why = f"the {which} id is in a range that /etc/sub{kind} gives to somebody's containers"
+        elif old in names and name not in names[old]:
             local = names[old][0]
             problem = local == ""
             why = "a local account with no name uses this old id" if problem else "a local account uses this old id"
@@ -132,8 +167,8 @@ def usable_ids(kind, id_map, names):
 
 # ---- where to look ----
 
-def plan_mounts(text, containers):
-    """From /proc/self/mountinfo: (paths to walk, [(path, why not, is that a problem)])."""
+def mount_table(text):
+    """{path: (device, which directory of that filesystem, type)} from /proc/self/mountinfo."""
     mounts = {}
     for line in text.splitlines():
         left, right = line.split(" - ", 1)
@@ -141,14 +176,21 @@ def plan_mounts(text, containers):
         path, root = _unescape(path), _unescape(root)
         mounts.pop(path, None)               # a later mount on the same path hides the earlier one
         mounts[path] = (device, root, right.split()[0])
+    return mounts
 
-    walk, not_walked = [], []
+
+def plan_mounts(text, containers):
+    """From /proc/self/mountinfo: (paths to walk, [(path, why not, is that a problem)])."""
+    mounts = mount_table(text)
+    ours, not_walked = [], []
     for path, (device, root, kind) in mounts.items():
         if kind in VIRTUAL:
-            if kind == "tmpfs" and not _under(path, ("/dev", "/run", "/sys", "/proc")):
+            if kind == "tmpfs" and (_under(path, ("/dev/shm",)) or not _under(path, ("/dev", "/run", "/sys", "/proc"))):
                 not_walked.append((path, "kept in memory (tmpfs)", False))
         elif _under(path, containers):
             not_walked.append((path, "container storage", False))
+        elif "/.zfs/snapshot/" in path:
+            not_walked.append((path, "a ZFS snapshot, which can't be changed", False))
         elif kind in NETWORK:
             not_walked.append((path, f"network filesystem ({kind})", False))
         elif kind in NO_OWNERS:
@@ -158,25 +200,29 @@ def plan_mounts(text, containers):
         elif kind not in LOCAL:
             not_walked.append((path, f"unknown filesystem type {kind}: use --roots if it should be walked", True))
         else:
-            twin = _twin(path, mounts, walk, containers)
-            if twin:
-                not_walked.append((path, f"same files as {twin}", False))
-            else:
-                walk.append(path)
-    return walk, not_walked
+            ours.append(path)
+    # The mounts that show most of a filesystem first: another one is only a copy if the first one is really walked.
+    chosen = []
+    for path in sorted(ours, key=lambda p: len(mounts[p][1].rstrip("/"))):
+        twin = _twin(path, mounts, chosen)
+        if twin:
+            not_walked.append((path, f"same files as {twin}", False))
+        else:
+            chosen.append(path)
+    return [p for p in ours if p in chosen], not_walked
 
 
-def _twin(path, mounts, walk, containers):
-    """Another mount that already shows these files, as with a bind mount."""
+def _twin(path, mounts, walk):
+    """Another mount that we walk and that already shows these files, as with a bind mount."""
     device, root, kind = mounts[path]
-    for other, (other_device, other_root, _) in mounts.items():
-        if other == path or other_device != device or _under(other, containers):
+    for other in walk:
+        other_device, other_root, _ = mounts[other]
+        if other_device != device:
             continue
         if other_root == root:
-            if other in walk:
-                return other
+            return other
         # btrfs subvolumes share a device but are separate trees, so only an identical root counts there.
-        elif kind != "btrfs" and _under(root, (other_root,)):
+        if kind != "btrfs" and _under(root, (other_root,)):
             original = os.path.normpath(os.path.join(other, os.path.relpath(root, other_root)))
             # A walk stops at every mount. If one covers the original, such as a directory mounted onto itself, the
             # walk of `other` never gets to these files.
@@ -193,25 +239,62 @@ def _unescape(text):
     return re.sub(r"\\([0-7]{3})", lambda m: chr(int(m[1], 8)), text)
 
 
-def container_storage():
-    found = {"/var/lib/docker", "/var/lib/containers", "/var/lib/containerd"}
+def container_storage(mountinfo="", etc="/etc"):
+    """The directories where containers keep their files, under every name that they have on this host."""
+    found = set(CONTAINER_STORAGE)
     try:
-        with open("/etc/docker/daemon.json") as f:
+        with open(os.path.join(etc, "docker/daemon.json")) as f:
             settings = json.load(f)
         found |= {settings[k] for k in ("data-root", "graph") if settings.get(k)}
     except FileNotFoundError:
         pass
     try:
-        with open("/etc/containers/storage.conf") as f:
+        with open(os.path.join(etc, "containers/storage.conf")) as f:
             found |= set(re.findall(r'^\s*graphroot\s*=\s*"([^"]+)"', f.read(), re.M))
     except FileNotFoundError:
         pass
-    return sorted(found | {os.path.realpath(p) for p in found})
+    try:
+        with open(os.path.join(etc, "containerd/config.toml")) as f:
+            found |= set(re.findall(r"""^\s*root\s*=\s*["'](/[^"']+)["']""", f.read(), re.M))
+    except FileNotFoundError:
+        pass
+    # What runs now shows where its storage is, also if that was only said on a command line.
+    for line in mountinfo.splitlines():
+        kind, _, options = line.split(" - ", 1)[1].partition(" ")
+        for folder in re.findall(r"(?:upperdir|workdir)=(/[^,]+)", options) if kind == "overlay" else ():
+            m = re.match(r"(/.+?)/(?:overlay2?|io\.containerd\.[^/]+|rootfs/overlayfs)/", _unescape(folder))
+            if m:
+                found.add(m[1])
+    found = {os.path.normpath(p) for p in found}
+    found |= {os.path.realpath(p) for p in found}
+    return sorted(found | {other for p in found for other in _other_names(p, mountinfo)})
 
 
-def missing_mounts(fstab, mountinfo):
+def _other_names(path, mountinfo):
+    """Where else the same directory, or a part of it, can be seen because of bind mounts."""
+    mounts = mount_table(mountinfo)
+    mount = max((m for m in mounts if _under(path, (m,))), key=len, default=None)
+    if mount is None:
+        return []
+    device, root, _ = mounts[mount]
+    place = os.path.normpath(os.path.join(root, os.path.relpath(path, mount)))
+    found = []
+    for other, (other_device, other_root, _) in mounts.items():
+        if other == mount or other_device != device:
+            continue
+        if _under(place, (other_root,)):
+            found.append(os.path.normpath(os.path.join(other, os.path.relpath(place, other_root))))
+        elif _under(other_root, (place,)):
+            found.append(other)
+    return found
+
+
+def missing_mounts(fstab, mountinfo, asked=()):
     """Local filesystems that /etc/fstab lists and that aren't mounted, such as on a dead disk. Only what is mounted
-    can be walked, so without this check their files would silently be left out. Same result as plan_mounts[1]."""
+    can be walked, so without this check their files would silently be left out. Same result as plan_mounts[1].
+
+    For directories that were asked for by name, any kind of filesystem that should hold them counts, also a network one
+    or one with noauto. Without it there is only an empty directory, and that would look clean."""
     mounted = set()
     for line in mountinfo.splitlines():
         left, right = line.split(" - ", 1)
@@ -220,12 +303,17 @@ def missing_mounts(fstab, mountinfo):
     missing = []
     for line in fstab.splitlines():
         fields = line.split()
-        if len(fields) < 3 or fields[0].startswith("#") or fields[2] not in LOCAL | {"auto"}:
+        if len(fields) < 3 or fields[0].startswith("#") or fields[2] in ("swap", "none"):
             continue
         path = os.path.normpath(_unescape(fields[1]))
+        holds = any(_under(r, (path,)) for r in asked)
+        if fields[2] not in LOCAL | {"auto"} and (not holds or fields[2] in VIRTUAL):
+            continue
         if not path.startswith("/") or path in mounted or os.path.realpath(path) in mounted:
             continue
-        if len(fields) > 3 and "noauto" in fields[3].split(","):
+        if holds:
+            missing.append((path, "in /etc/fstab but not mounted, and it should hold what you asked for", True))
+        elif len(fields) > 3 and "noauto" in fields[3].split(","):
             missing.append((path, "in /etc/fstab as noauto, and not mounted now", False))
         else:
             missing.append((path, "in /etc/fstab but not mounted: is the disk missing?", True))
@@ -236,7 +324,9 @@ def plan_roots(roots, mountpoints=()):
     """Check directories given by hand. Same result as plan_mounts. A root inside another one is fine if it
     is one of the mountpoints."""
     walk, not_walked = [], []
+    # Links are only resolved in the part above it, so that a root, what to skip and the mounts can be compared.
     roots = [os.path.abspath(r) for r in roots]
+    roots = [r if os.path.islink(r) else os.path.realpath(r) for r in roots]
     for r in dict.fromkeys(roots):
         outer = [o for o in roots if o != r and _under(r, (o,)) and r not in mountpoints]
         if os.path.islink(r):
@@ -248,6 +338,22 @@ def plan_roots(roots, mountpoints=()):
         else:
             walk.append(r)
     return walk, not_walked
+
+
+def real_names(path):
+    """The names under which a walk can meet a directory: links above it are resolved, and it can be a link itself."""
+    path = os.path.abspath(path)
+    return {os.path.join(os.path.realpath(os.path.dirname(path)), os.path.basename(path)), os.path.realpath(path)}
+
+
+def is_there(path):
+    try:
+        os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        pass                                 # it can't be seen from here, and that is something else
+    return True
 
 
 def skips_for(skips, names):
@@ -278,7 +384,10 @@ def find_disks(path, mountinfo, tree=False):
     pool = f"device {os.major(dev)}:{os.minor(dev)}"
     if os.major(dev) == 0:                   # btrfs, ZFS and others don't show their disk in st_dev
         if source.startswith("/dev/"):
-            dev = os.stat(source).st_rdev
+            try:
+                dev = os.stat(source).st_rdev
+            except OSError:
+                pass                         # in a container, or a name such as /dev/root: a disk of unknown kind
         elif fstype == "zfs":
             pool = "pool " + source.split("/")[0]
     disks = disks_under(f"/sys/dev/block/{os.major(dev)}:{os.minor(dev)}")
@@ -369,14 +478,44 @@ def _undisturbed():
         signal.pthread_sigmask(signal.SIG_SETMASK, before)
 
 
-def change(path, seen, uid, gid):
+def open_entry(path, folder=None):
+    """A handle on the entry itself, which can't be used to read it. `folder` is the open directory that it is in. Without
+    one, the whole path is checked: a user who swaps a directory in it for a link must not send us somewhere else."""
+    if folder is not None:
+        return os.open(os.path.basename(path), os.O_PATH | os.O_NOFOLLOW, dir_fd=folder)
+    fd = os.open(path, os.O_PATH | os.O_NOFOLLOW)
+    if os.readlink(f"/proc/self/fd/{fd}") != trusted_path(path):
+        os.close(fd)
+        raise OSError(errno.ESTALE, "a directory in its path is a link, or was replaced while we were looking")
+    return fd
+
+
+def trusted_path(path):
+    """The path with its links resolved, except for the last part. Only links that root made in a directory of root
+    count, such as /data -> /srv/data. Any other one stays, and then this isn't where the entry really is."""
+    path = os.path.abspath(path)
+    return os.path.join(_trusted_folder(os.path.dirname(path)), os.path.basename(path))
+
+
+@functools.lru_cache(maxsize=10_000)
+def _trusted_folder(folder, depth=0):
+    real = "/"
+    for part in folder.split("/")[1:] if folder != "/" else ():
+        above, real = real, os.path.join(real, part)
+        st, holder = os.lstat(real), os.stat(above)
+        if stat.S_ISLNK(st.st_mode) and st.st_uid == 0 == holder.st_uid and not holder.st_mode & 0o022 and depth < 40:
+            real = _trusted_folder(os.path.normpath(os.path.join(above, os.readlink(real))), depth + 1)
+    return real
+
+
+def change(path, seen, uid, gid, folder=None):
     """Give one entry its new ids. `seen` is its stat from the scan, and None for an id means leave it.
 
     Returns (did we change it, what could not be put back or None). Raises OSError if nothing was changed.
 
     Everything goes through one handle on the entry itself, never through the path a second time, so a file or
     symbolic link swapped in meanwhile can't be changed by mistake."""
-    fd = os.open(path, os.O_PATH | os.O_NOFOLLOW)
+    fd = open_entry(path, folder)
     try:
         here = f"/proc/self/fd/{fd}"
         st = os.fstat(fd)
@@ -395,17 +534,25 @@ def change(path, seen, uid, gid):
         capabilities = _capabilities(here) if regular else None
         with _undisturbed():
             os.chown(here, -1 if uid is None else uid, -1 if gid is None else gid)
-            return True, _put_back(fd, here, special, capabilities)
+            lost = _put_back(fd, here, special, capabilities)
+            now = os.fstat(fd)
+            if (now.st_uid, now.st_gid) != target:
+                raise OSError(errno.EIO, "the server said yes, but kept the old owner")
+            return True, lost
     finally:
         os.close(fd)
 
 
-def read_acls(path):
+class PartlyChanged(OSError):
+    """One of the two ACLs of a directory has its new ids, and the other one doesn't."""
+
+
+def read_acls(path, handle=False):
     """{attribute: bytes}, straight from the filesystem: with ids, never names, and the rights before the mask."""
     found = {}
     for name in ACLS:
         try:
-            found[name] = os.getxattr(path, name)
+            found[name] = os.getxattr(path, name, follow_symlinks=handle)
         except OSError as problem:
             if problem.errno not in (errno.ENODATA, errno.EOPNOTSUPP):       # not supported by this kind of entry
                 raise
@@ -431,11 +578,11 @@ def new_acl(raw, uid, gid):
                                for (tag, number), rights in sorted(entries.items())), found, joined)
 
 
-def change_acl(path, seen, uid, gid):
+def change_acl(path, seen, uid, gid, folder=None):
     """Give the ids inside the ACLs of one entry their new numbers. Same answer as change().
 
     Each ACL is replaced in one step, so nobody loses access in between, and its mask stays as it was."""
-    fd = os.open(path, os.O_PATH | os.O_NOFOLLOW)
+    fd = open_entry(path, folder)
     try:
         here = f"/proc/self/fd/{fd}"
         st = os.fstat(fd)
@@ -444,15 +591,22 @@ def change_acl(path, seen, uid, gid):
         special = st.st_mode & (stat.S_ISUID | stat.S_ISGID)
         changed = False
         with _undisturbed():
-            for name, raw in read_acls(here).items():
-                new, found, _ = new_acl(raw, uid, gid)
-                if found["uid"] or found["gid"]:
-                    os.setxattr(here, name, new)
-                    changed = True
-            for raw in read_acls(here).values() if changed else ():
-                left = new_acl(raw, uid, gid)[1]
-                if left["uid"] or left["gid"]:
-                    raise OSError(errno.EIO, "the server said yes, but kept the old id in the ACL")
+            try:
+                for name, raw in read_acls(here, True).items():
+                    new, found, _ = new_acl(raw, uid, gid)
+                    if found["uid"] or found["gid"]:
+                        os.setxattr(here, name, new)
+                        changed = True
+                for raw in read_acls(here, True).values() if changed else ():
+                    left = new_acl(raw, uid, gid)[1]
+                    if left["uid"] or left["gid"]:
+                        raise OSError(errno.EIO, "the server said yes, but kept the old id in the ACL")
+            except OSError as problem:
+                if not changed:
+                    raise
+                lost = _put_back(fd, here, special, None)
+                raise PartlyChanged(problem.errno, f"PARTLY changed, {problem.strerror}"
+                                                   + (f", and lost {lost}" if lost else "")) from None
             return changed, _put_back(fd, here, special, None) if changed else None
     finally:
         os.close(fd)
@@ -479,25 +633,54 @@ def cannot_change(folder, uid, gid):
     """Try to give a new file in this directory new ids. Returns what is wrong, or None. Mode bits and mount options
     don't tell: root squash is decided by the server."""
     uid, gid = next(iter(uid.values()), None), next(iter(gid.values()), None)
-    path = os.path.join(folder, f".idremap-test-{os.getpid()}-{os.urandom(4).hex()}")
-    before = os.stat(folder)
+    name = f".idremap-test-{os.getpid()}-{os.urandom(4).hex()}"
+    # Everything goes through this handle: somebody could put a link in the place of the directory.
     try:
-        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+        there = open_folder(folder)
     except OSError as problem:
-        return f"can't make a test file there: {problem.strerror}{_squash(problem)}"
+        return f"can't open it: {problem.strerror}"
+    before, wrong = os.fstat(there), None
     try:
-        os.fchown(fd, -1 if uid is None else uid, -1 if gid is None else gid)
-        st = os.lstat(path)
-        for kind, wanted, got in (("uid", uid, st.st_uid), ("gid", gid, st.st_gid)):
-            if wanted is not None and got != wanted:
-                return f"a test file was given {kind} {wanted}, but the server made it {got}"
-    except OSError as problem:
-        return f"can't change the owner of a test file there: {problem.strerror}{_squash(problem)}"
+        try:
+            fd = os.open(name, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600, dir_fd=there)
+        except OSError as problem:
+            return f"can't make a test file there: {problem.strerror}{_squash(problem)}"
+        try:
+            os.fchown(fd, -1 if uid is None else uid, -1 if gid is None else gid)
+            st = os.stat(name, dir_fd=there, follow_symlinks=False)
+            for kind, wanted, got in (("uid", uid, st.st_uid), ("gid", gid, st.st_gid)):
+                if wanted is not None and got != wanted:
+                    wrong = f"a test file was given {kind} {wanted}, but the server made it {got}"
+                    break
+        except OSError as problem:
+            wrong = f"can't change the owner of a test file there: {problem.strerror}{_squash(problem)}"
+        finally:
+            os.close(fd)
+            try:
+                os.unlink(name, dir_fd=there)
+                os.utime(there, ns=(before.st_atime_ns, before.st_mtime_ns))       # people may choose by age
+            except OSError as problem:
+                wrong = wrong or f"can't clean up the test file {name}: {problem.strerror}"
     finally:
+        os.close(there)
+    return wrong
+
+
+def open_folder(path):
+    """Open a directory to read it, without following a link anywhere in the path. `path` has no links of its own, so if
+    we end up somewhere else, somebody replaced a part of it."""
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    try:
+        fd = os.open(path, flags | os.O_NOATIME)
+    except PermissionError:                  # only root and the owner may look without leaving a trace
+        fd = os.open(path, flags)
+    where = os.readlink(f"/proc/self/fd/{fd}")
+    if where != path:
         os.close(fd)
-        os.unlink(path)
-        os.utime(folder, ns=(before.st_atime_ns, before.st_mtime_ns))      # people may choose by age
-    return None
+        if where == path + " (deleted)":
+            raise FileNotFoundError(errno.ENOENT, "it is gone")
+        raise OSError(errno.ESTALE, "it was replaced or renamed while we were looking")
+    return fd
 
 
 def _squash(problem):
@@ -551,6 +734,7 @@ class Walk:
         self.status = None
         # The first worker starts with the root. Putting it in the queue here would start a thread in this process, and
         # starting workers next to a thread can hang them.
+        self.parent = os.getpid()
         self.workers = [fork.Process(target=self._work, args=(n == 0,), daemon=True) for n in range(jobs)]
         for w in self.workers:
             w.start()
@@ -568,12 +752,17 @@ class Walk:
     def report(self, disks, kind):
         self.stop.set()
         total = _empty_counts()
-        for _ in self.workers:
+        # On slow storage it can take a while until they notice. Their counts matter, so wait while they are alive.
+        missing, patience = len(self.workers), time.time() + 600
+        while missing:
+            alive = any(w.is_alive() for w in self.workers)
             try:
-                _add(total, self.results.get(timeout=30))
+                _add(total, self.results.get(timeout=1))
+                missing -= 1
             except queue.Empty:
-                self.status = "a worker died"
-                break
+                if not alive or time.time() > patience:
+                    self.status = "a worker died"
+                    break
         for w in self.workers:
             w.join(timeout=5)
             if w.is_alive():
@@ -583,12 +772,27 @@ class Walk:
         match["inodes"] = match["entries"] - match.pop("links") + len(match.pop("linked"))
         if self.status == "complete" and total["errors"]:
             self.status = "errors"
+        try:
+            if self.status == "complete" and os.lstat(self.root).st_dev != self.device:
+                self.status = "went away while it was walked"
+        except OSError:
+            self.status = "went away while it was walked"
         emit("walked", path=self.root, status=self.status, seconds=round(time.time() - self.started, 1),
-             disks=sorted(disks), kind=kind, jobs=len(self.workers), **total)
+             disks=sorted(disks), kind=kind, jobs=len(self.workers),
+             host_disk=self.tree and self.device == os.stat(HOST_DISK).st_dev, **total)
         return self.status == "complete"
 
+    def enough(self):
+        return self.stop.is_set()
+
     def _work(self, first):
-        signal.signal(signal.SIGINT, signal.SIG_IGN)       # never between a change of owner and putting setuid back
+        # The main process tells the workers when to stop, so that what they did is still reported.
+        told = []
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
+        signal.signal(signal.SIGTERM, lambda *_: told.append(True))
+        # If the main process was killed, nobody tells them any more.
+        self.enough = lambda: bool(told) or self.stop.is_set() or os.getppid() != self.parent
         counts = _empty_counts()
         stack = []
         try:
@@ -598,13 +802,13 @@ class Walk:
                     self._look(self.root, os.lstat(self.root), counts)
                 except OSError as problem:
                     _failed(counts, problem, self.root)
-            while not self.stop.is_set():
+            while not self.enough():
                 if not stack:
                     try:
                         stack.append(self.todo.get(timeout=0.1))
                     except queue.Empty:
                         continue
-                while stack and not self.stop.is_set():
+                while stack and not self.enough():
                     before = counts["entries"]
                     self._directory(stack.pop(), stack, counts)
                     with self.seen.get_lock():
@@ -626,37 +830,53 @@ class Walk:
 
     def _directory(self, path, stack, counts):
         try:
-            with os.scandir(path) as entries:
-                # Looking into a directory can mount something there, and then these are not our entries.
-                if self.tree and os.stat(path).st_dev != self.device:
-                    _failed(counts, None, path, OTHER_MOUNT)
-                    return
+            folder = open_folder(path)
+        except OSError as problem:
+            _failed(counts, problem, path, folder=True)
+            return
+        try:
+            # Looking into a directory can mount something there, and then these are not our entries.
+            if self.tree and os.fstat(folder).st_dev != self.device:
+                _failed(counts, None, path, OTHER_MOUNT)
+                return
+            with os.scandir(folder) as entries:
                 for n, e in enumerate(entries):
-                    if n % 1000 == 0 and self.stop.is_set():       # asking takes a lock that all workers share
+                    if n % 1000 == 0 and self.enough():            # asking takes a lock that all workers share
                         return
-                    try:
-                        st = e.stat(follow_symlinks=False)
-                    except OSError as problem:
-                        _failed(counts, problem, e.path)
-                        continue
-                    if e.path in self.leave_out:
-                        continue
-                    if self.tree and stat.S_ISDIR(st.st_mode):
-                        if e.name in self.snapshots:
-                            emit("not walked", path=e.path, why="snapshots, which can't be changed", problem=False)
-                            continue
-                        if st.st_dev != self.device:
-                            _failed(counts, None, e.path, OTHER_MOUNT)
-                            continue
-                    elif stat.S_ISDIR(st.st_mode) and st.st_dev != self.device:
-                        st = self._other_device(e.path, counts)
-                        if not st:
-                            continue
-                    self._look(e.path, st, counts)
-                    if stat.S_ISDIR(st.st_mode) and st.st_dev == self.device:
-                        stack.append(e.path)
+                    self._entry(folder, path, e, stack, counts)
+        except OSError as problem:
+            _failed(counts, problem, path, folder=True)
+        finally:
+            os.close(folder)
+
+    def _entry(self, folder, above, e, stack, counts):
+        path = os.path.join(above, e.name)
+        if path in self.leave_out:           # before asking anything: a dead file server never answers
+            return
+        try:
+            st = e.stat(follow_symlinks=False)
         except OSError as problem:
             _failed(counts, problem, path)
+            return
+        is_folder = stat.S_ISDIR(st.st_mode)
+        if self.tree and is_folder:
+            if e.name in self.snapshots:
+                problem = not real_snapshots(st, os.fstat(folder), os.access(e.name, os.W_OK, dir_fd=folder))
+                emit("not walked", path=path, why=MAYBE_NOT_SNAPSHOTS if problem else
+                     "snapshots, which can't be changed", problem=problem)
+                if problem:
+                    _failed(counts, None, path, "not walked")
+                return
+            if st.st_dev != self.device:
+                _failed(counts, None, path, OTHER_MOUNT)
+                return
+        elif is_folder and st.st_dev != self.device:
+            st = self._other_device(path, counts)
+            if not st:
+                return
+        self._look(path, st, counts, folder)
+        if stat.S_ISDIR(st.st_mode) and st.st_dev == self.device:
+            stack.append(path)
 
     def _other_device(self, path, counts):
         """The mounts are left out before the walk starts, so this one is newer, or it isn't a mount. Its stat if it is
@@ -679,7 +899,7 @@ class Walk:
             return None
         return st
 
-    def _look(self, path, st, counts):
+    def _look(self, path, st, counts, folder=None):
         counts["entries"] += 1
         for kind, number in (("uid", st.st_uid), ("gid", st.st_gid)):
             counts["owners"][kind][number] = counts["owners"][kind].get(number, 0) + 1
@@ -689,7 +909,7 @@ class Walk:
         joined = False
         if self.acl:
             try:
-                found, joined = self._in_acls(path, st)
+                found, joined = self._in_acls(path, st, folder)
             except OSError as problem:
                 _failed(counts, problem, path)
                 return
@@ -700,6 +920,9 @@ class Walk:
             match["too_new"] += 1
             return
         match["entries"] += 1
+        if stat.S_ISREG(st.st_mode) and st.st_mode & (stat.S_ISUID | stat.S_ISGID) and not self.acl:
+            match["special"] += 1
+            match["special_examples"] = [*match["special_examples"], path][:EXAMPLES]
         if st.st_nlink > 1 and not stat.S_ISDIR(st.st_mode):
             match["links"] += 1
             if st.st_ino in match["linked"] or len(match["linked"]) < MANY_LINKS:
@@ -712,11 +935,11 @@ class Walk:
         if self.apply:
             try:
                 if self.acl:
-                    changed, lost = change_acl(path, st, self.rules.uid, self.rules.gid)
+                    changed, lost = change_acl(path, st, self.rules.uid, self.rules.gid, folder)
                 else:
-                    changed, lost = change(path, st, new_uid, new_gid)
+                    changed, lost = change(path, st, new_uid, new_gid, folder)
             except OSError as problem:
-                _failed(counts, problem, path, "not changed, ")
+                _failed(counts, problem, path, "" if isinstance(problem, PartlyChanged) else "not changed, ")
                 return
             if lost:
                 emit("not restored", path=path, lost=lost, mode=oct(stat.S_IMODE(st.st_mode)))
@@ -727,10 +950,12 @@ class Walk:
         if self.list_matches:
             emit("file", path=path, uid=st.st_uid, gid=st.st_gid, new_uid=new_uid, new_gid=new_gid)
 
-    def _in_acls(self, path, st):
+    def _in_acls(self, path, st, folder):
         """([(kind, old id), ...], did one of them have an entry for the new id as well)"""
         ids, joined = set(), False
         if not stat.S_ISLNK(st.st_mode):     # a link has no ACL, and asking would give the one of its target
+            if folder is not None:
+                path = f"/proc/self/fd/{folder}/{os.path.basename(path)}"
             for raw in read_acls(path).values():
                 _, found, both = new_acl(raw, self.rules.uid, self.rules.gid)
                 ids |= {(kind, old) for kind, olds in found.items() for old in olds}
@@ -738,10 +963,16 @@ class Walk:
         return sorted(ids), joined
 
 
+def real_snapshots(st, above, writable):
+    """Is this what a file server shows, and not a directory that somebody gave the same name? The real ones belong to
+    root, or are another filesystem, or another view of the directory above. Some look as if one could write there."""
+    return st.st_dev != above.st_dev or st.st_uid == 0 or st.st_ino == above.st_ino or not writable
+
+
 def _empty_counts():
-    return {"entries": 0, "owners": {"uid": {}, "gid": {}}, "errors": 0, "error_examples": [], "vanished": 0,
+    return {"entries": 0, "owners": {"uid": {}, "gid": {}}, "errors": 0, "error_examples": [], "vanished": 0, "vanished_folders": 0,
             "match": {"entries": 0, "uid": {}, "gid": {}, "too_new": 0, "changed": 0, "joined": 0, "links": 0,
-                      "linked": set(), "links_not_compared": 0}}
+                      "linked": set(), "links_not_compared": 0, "special": 0, "special_examples": []}}
 
 
 def _add(total, part):
@@ -756,9 +987,9 @@ def _add(total, part):
             total[key] = total.get(key, 0) + value
 
 
-def _failed(counts, problem, path, what=""):
+def _failed(counts, problem, path, what="", folder=False):
     if isinstance(problem, FileNotFoundError):       # deleted while we were walking
-        counts["vanished"] += 1
+        counts["vanished_folders" if folder else "vanished"] += 1
         return
     counts["errors"] += 1
     if len(counts["error_examples"]) < EXAMPLES:
@@ -780,6 +1011,10 @@ def batch(job, paths):
         try:
             done = _change_one(name, rules, job.get("skip", []))
         except FileNotFoundError:
+            if not_mounted(name):
+                failed.setdefault("not there, and neither is its directory. Is the volume mounted on this agent?",
+                                  []).append(name)
+                continue
             done = "gone"
         except OSError as problem:
             failed.setdefault(problem.strerror or str(problem), []).append(name)
@@ -801,12 +1036,23 @@ def _change_one(path, rules, skip):
         return "not on an old id"            # the catalog was behind, or another name of the file came first
     if _under(path, skip):
         return "skipped as asked"
-    if not rules.age_fits(st):
-        return "left because of its age"
+    if not rules.age_fits(st):               # read or changed since the scan
+        raise OSError(errno.EAGAIN, TOO_NEW)
     _, lost = change(path, st, new_uid, new_gid)
     if lost:
         raise OSError(errno.EIO, f"changed, but lost {lost} (mode was {oct(stat.S_IMODE(st.st_mode))})")
     return "changed"
+
+
+def not_mounted(path):
+    """For a path that is gone: the place where a volume should be mounted, or None. If the nearest directory that exists
+    is on the disk that this host starts from, then this is no shared storage, only what lies under it."""
+    folder, below = os.path.dirname(path), None
+    while not os.path.isdir(folder):
+        folder, below = os.path.dirname(folder), folder
+    if os.stat(folder).st_dev != os.stat(HOST_DISK).st_dev:
+        return None
+    return below if any(os.scandir(folder)) else folder
 
 
 def set_priority(job):
@@ -832,23 +1078,26 @@ def main():
     mountpoints = {_unescape(line.split()[4]) for line in mountinfo.splitlines()}
 
     etc = job.get("etc", "/etc")
-    accounts = not tree or any(mount_of(os.path.abspath(r), mountinfo)[0] in LOCAL for r in job["roots"])
-    uid = usable_ids("uid", job.get("uid", {}), local_names(os.path.join(etc, "passwd")) if accounts else {})
-    gid = usable_ids("gid", job.get("gid", {}), local_names(os.path.join(etc, "group")) if accounts else {})
+    accounts = not tree or any(mount_of(os.path.realpath(r), mountinfo)[0] in LOCAL for r in job["roots"])
+    uid = usable_ids("uid", job.get("uid", {}), local_names(os.path.join(etc, "passwd")) if accounts else {},
+                     container_ids(os.path.join(etc, "subuid")))
+    gid = usable_ids("gid", job.get("gid", {}), local_names(os.path.join(etc, "group")) if accounts else {},
+                     container_ids(os.path.join(etc, "subgid")))
     rules = Rules(uid, gid, job.get("mtime"), job.get("atime"))
 
-    containers = container_storage()
+    containers = container_storage(mountinfo, job.get("etc", "/etc"))
     if job.get("roots"):
-        roots, not_walked = plan_roots(job["roots"], mountpoints if tree else ())
+        roots, not_walked = plan_roots(job["roots"], mountpoints)
     else:
         roots, not_walked = plan_mounts(mountinfo, containers)
-    skip = [os.path.abspath(s) for s in skips_for(job.get("skip", []), {job.get("host", ""), os.uname().nodename})]
+    wanted = [os.path.abspath(s) for s in skips_for(job.get("skip", []), {job.get("host", ""), os.uname().nodename})]
+    skip = sorted({name for s in wanted for name in real_names(s)})
+    asked = [n for r in job.get("roots") or [] for n in {os.path.abspath(r), os.path.realpath(r)}]
     try:
         with open(os.path.join(etc, "fstab")) as f:
-            missing = missing_mounts(f.read(), mountinfo)
+            missing = missing_mounts(f.read(), mountinfo, asked)
     except FileNotFoundError:
         missing = []
-    asked = [os.path.abspath(r) for r in job.get("roots") or []]
     if asked:                                # only the ones that matter for what was asked
         missing = [m for m in missing if _under(m[0], asked) or any(_under(r, (m[0],)) for r in asked)]
     if job.get("skip_missing_disks"):
@@ -858,16 +1107,28 @@ def main():
                    for path, why, problem in missing]
     missing = [(path, "skipped as asked", False) if _under(path, skip) else (path, why, problem)
                for path, why, problem in missing]
+    # On one host this is a mistake. On many, a directory that only some of them have is normal, and _typos() in cli.py
+    # notices if none of them has it.
+    for_us = {os.path.abspath(s.partition(":")[2]) for s in job.get("skip", []) if not s.startswith("/")}
+    typos = [(folder, NO_SUCH_SKIP, tree or not job.get("host") or folder in for_us) for folder in wanted
+             if not is_there(folder) and not any(_under(folder, (path,)) for path, _, _ in missing)]
     not_walked = [n for n in not_walked if n[0] not in {path for path, _, _ in missing}] + missing
     not_walked += [(r, "skipped as asked", False) for r in roots if _under(r, skip)]
     roots = [r for r in roots if not _under(r, skip)]
+    not_walked += typos
+    if job.get("apply") is True and any(problem for _, _, problem in typos):
+        not_walked += [(r, "nothing was changed here, because a directory to skip doesn't exist", True) for r in roots]
+        roots = []
     listed = {path for path, _, _ in not_walked}
     for paths, why in ((skip, "skipped as asked"), (containers, "container storage")):
         not_walked += [(p, why, False) for p in paths
                        if p not in listed and p not in roots and _under(p, roots) and os.path.isdir(p)]
+    if job.get("roots"):
+        inside = [(p, mount_of(p, mountinfo)[0]) for p in sorted(mountpoints)
+                  if p not in roots and _under(p, roots) and not _under(p, [*skip, *containers])]
+        not_walked += [(p, OTHER_MOUNT if tree or kind in LOCAL else f"another filesystem is mounted here ({kind})",
+                        tree or kind in LOCAL) for p, kind in inside]
     if tree:
-        not_walked += [(p, OTHER_MOUNT, True) for p in sorted(mountpoints)
-                       if p not in roots and _under(p, roots) and not _under(p, [*skip, *containers])]
         for r in roots if job.get("apply") is True and (uid or gid) else []:
             why = cannot_change(r, uid, gid)
             if why:
@@ -877,6 +1138,12 @@ def main():
     without = [(r, *why) for r, why in without if why]
     not_walked += without
     looked_at = bool(roots)                  # also when it turns out that there can't be ACLs
+    if not looked_at and not job.get("roots") and mount_of("/", mountinfo)[0] in VIRTUAL | NETWORK | IMAGES \
+            and not any(problem for _, _, problem in not_walked):
+        not_walked.append(("/", "this host has no disks of its own", False))
+        looked_at = True
+    elif not looked_at and not any(problem for _, _, problem in not_walked):
+        not_walked.append(("/", "no local filesystem was found to walk", True))
     roots = [r for r in roots if r not in {path for path, _, _ in without}]
     for path, why, problem in not_walked:
         emit("not walked", path=path, why=why, problem=problem)
@@ -894,8 +1161,9 @@ def main():
 
     # Ctrl-C: let the workers finish the directory they are in, and report what was done until then.
     interrupted = []
-    signal.signal(signal.SIGINT, lambda *_: interrupted.append(True))
-    waiting, running, told = [], [], time.time()
+    for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(number, lambda *_: interrupted.append(True))
+    waiting, running, told, walked = [], [], time.time(), 0
     for r in roots:
         try:
             waiting.append((r, *find_disks(r, mountinfo, tree)))
@@ -920,6 +1188,7 @@ def main():
                 gone(root)
             else:
                 running.append((walk, disks, kind))
+                walked += 1
         for entry in list(running):
             walk, disks, kind = entry
             if walk.finished():
@@ -930,6 +1199,9 @@ def main():
             for walk, _, _ in running:
                 emit("progress", path=walk.root, entries=walk.seen.value, seconds=round(told - walk.started))
         time.sleep(0.02)
+    if roots and not walked and complete:
+        emit("not walked", path="/", why="every filesystem went away before it was walked", problem=True)
+        complete = False
     emit("end", complete=complete, seconds=round(time.time() - began, 1))
 
 

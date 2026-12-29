@@ -92,13 +92,16 @@ def test_without_any_records(idremap):
 
 
 def test_nobody_looked_since_the_last_change(idremap, record, looked):
-    assert "since the last change" not in idremap("report", *DAYS, **maps()).stdout
+    assert "nobody has looked since" not in idremap("report", *DAYS, **maps()).stdout
     late = {"finished": time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime(time.time() + 60))}
     record(ran("a", changed=0), late)
     assert idremap("report", *DAYS, **maps()).returncode == 0
     record(ran("a", changed=1), late)
     r = idremap("report", *DAYS, **maps())
-    assert r.returncode == 2 and "Nobody has looked since the last change" in r.stdout
+    assert r.returncode == 2 and "NOT KNOWN for host a" in r.stdout and "nobody has looked since" in r.stdout
+    # A host that is gone for good can be left out.
+    assert idremap("report", *DAYS, "--exclude-hosts", "a", **maps()).returncode == 0
+    assert idremap("report", *DAYS, "--exclude-places", "host a", **maps()).returncode == 0
 
 
 def test_hosts_that_were_not_reached(idremap, record):

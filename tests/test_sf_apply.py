@@ -3,6 +3,7 @@
 """sf chown --apply. The pretend Starfish runs the real command of each job, on real files in a temporary directory."""
 import json
 import os
+import shutil
 
 import pytest
 from idremap.jobs import explain, reasons
@@ -11,6 +12,7 @@ from test_starfish import entry, full_scan, monitor, sf  # noqa: F401 (sf is a f
 
 pytestmark = needs_group
 APPLY = ("sf", "chown", "--apply")
+needs_ansible = pytest.mark.skipif(not shutil.which("ansible"), reason="needs Ansible")
 
 
 @pytest.fixture
@@ -195,6 +197,7 @@ def test_uids_first_then_the_gids_that_are_left():
     assert [n for _, n in parts(pairs, {"uid": {1, 2}, "gid": {5, 6}}, 1)] == [3, 1, 4, 3]
 
 
+@needs_ansible
 def test_agents_through_ansible(apply, tree, tmp_path):
     (tmp_path / "ansible.cfg").write_text("[defaults]\n")
     (tmp_path / "inventory").write_text("agent.example.org ansible_connection=local\n"
@@ -224,6 +227,7 @@ def test_a_reason_with_a_hint_and_an_example():
                                      "for example /data/f1")
 
 
+@needs_ansible
 def test_a_temp_folder_that_ansible_cannot_use(apply, tree, tmp_path):
     (tmp_path / "ansible.cfg").write_text("[defaults]\n")
     (tmp_path / "inventory").write_text("".join(f"agent{n}.example.org ansible_connection=local\n" for n in (1, 2)))

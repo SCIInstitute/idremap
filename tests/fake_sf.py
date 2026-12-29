@@ -55,7 +55,7 @@ def matches(entry, found, root):
     for option, value, negated in found:
         if option == "--root-only" and entry["path"] != root:
             return False
-        if option == "--type" and entry["type"] != value:
+        if option == "--type" and (entry["type"] == value) == negated:
             return False
         if option == "--ppath-re" and bool(re.search(value, parent)) == negated:
             return False
@@ -76,6 +76,9 @@ def query(data, args):
     given = {n: v for n, v, _ in found}
     if volume in data.get("broken", []):
         fail("could not connect to server", 1)
+    if len({negated for n, _, negated in found if n == "--type"}) > 1:
+        fail("Invalid query: Can not use filter 'type' with positive and negative options (with '-not' and without '-not')"
+             " at the same time", 2)
     entries = [e for e in data["volumes"][volume].get("entries", []) if matches(e, found, root.strip("/"))]
     if "--group-by" in given:
         if "--type" not in given:

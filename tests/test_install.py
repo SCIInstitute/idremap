@@ -55,10 +55,10 @@ def test_a_sticky_directory_above_is_fine(folder):
     install(str(folder), "run1", "", JOB)
 
 
-def test_a_symlink_is_followed_before_checking(folder, tmp_path):
+def test_a_symlink_is_refused(folder, tmp_path):
     (tmp_path / "open").mkdir()
     (tmp_path / "open").chmod(0o777)
     folder.parent.mkdir()
     folder.symlink_to(tmp_path / "open")
-    with pytest.raises(InstallError, match="others can write"):
+    with pytest.raises(InstallError, match="is a link"):
         install(str(folder), "run1", "", JOB)

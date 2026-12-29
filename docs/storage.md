@@ -55,10 +55,14 @@ start it inside `tmux` or `screen`.
   each tree**, gives it new ids, looks at what the server made of that, and
   removes it. If that fails, for example because of root squash, nothing in
   that tree is changed. A dry run writes nothing, so it can't test this.
+- If a tree turns out to be on the disk of the host itself, the output says
+  so. Then the storage is probably not mounted.
 - **It stays on one filesystem.** Another one mounted inside the tree is
   named, and counts as a problem until you add it to `--roots` or `--skip`.
 - Directories named `.snapshot` or `.zfs` are left out and named, because
-  snapshots can't be changed. `--snapshot-dirs` sets other names.
+  snapshots can't be changed. `--snapshot-dirs` sets other names. One that a
+  user made with such a name is a problem, until you give it to `--skip` or
+  leave that name out of `--snapshot-dirs`.
 - This host's own accounts don't matter on a network filesystem. For
   `--roots` on a local disk they do, as with `local`.
 - The top directory is changed first, and every directory before what is in
@@ -71,6 +75,8 @@ start it inside `tmux` or `screen`.
 
 People keep working meanwhile, and somebody with an old login or a running
 program can still make files on an old id. Run the dry run again afterwards.
+Directories that go away during the walk are counted, because one that was
+renamed can be missed.
 
 Links, setuid, setgid, [hard links](lessons.md#hard-links), ages and records
 work as for local disks.

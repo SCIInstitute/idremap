@@ -22,5 +22,18 @@ all:
 - btrfs subvolumes, other storage systems, other Linux distributions, and
   NFSv4
 
+**Known limits.** We know about these and left them as they are:
+
+- Files in named Docker volumes, and ZFS datasets that aren't mounted, are
+  not checked and not mentioned.
+- `active check` goes by the number. If another, local account has the same
+  number as an old id, it reports the person in the map.
+- What a host answers is read into memory whole, so a broken or hostile host
+  can use up the memory of the admin host.
+- A directory that somebody renames during a walk can be missed. The output
+  says how many went away. Run it again.
+- Over NFS the server decides whether looking into a directory changes its
+  access time.
+
 If you try one of these, please open an issue and say how it went, also if
 it simply worked.

@@ -6,15 +6,15 @@ gid_map = "gid-map.csv"
 # catches typing mistakes and swapped columns. The default for each is 1000-4294967293.
 # 65534 and 65535 only count when listed by themselves, for example "700, 1000-65533, 65535".
 valid_old_uids = "20000-39999"
-valid_new_uids = "1200000-1299999"
+valid_new_uids = "70000-99999"
 valid_old_gids = "700, 1000-39999"
-valid_new_gids = "1200000-1299999"
+valid_new_gids = "70000-99999"
 
 # Ids that must never be changed or handed out, such as local service accounts.
 protected_uids = "30090-30099"
 # protected_gids = "998, 999"
 
-# Set to true if some people have two old ids that become one new id.
+# Set to true if some people have two old ids that become one new id. Both lines need the same name.
 allow_merge = false
 
 # Scanning a host's own disks. The values shown are the defaults, except skip, which is empty.
@@ -50,7 +50,8 @@ allow_merge = false
 # volumes = ["home", "projects"]          # leave out volumes that are only a copy of another one
 # volume_skip = ["projects:host-backups"] # these directories are left out
 # max_catalog_age = 8                     # days since the last full scan. Leaves room for a weekly one
-# queries = 8                             # questions to Starfish at the same time
+# max_backlog = 10000                     # changes the accelerator may still have to load
+# queries = 8                              # questions to Starfish at the same time
 
 # Changing them with Starfish jobs ("sf chown --apply"). agent_dir has no default, and is needed.
 # agent_dir = "/shared/idremap"           # where the Starfish agents find the script and the maps

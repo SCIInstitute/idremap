@@ -59,8 +59,8 @@ def test_a_second_name_of_the_same_file_is_fine(batch, tree):
 def test_skipped_and_too_new_are_left_alone(batch, tree):
     answers, _, _ = batch([tree / "sub", tree / "sub/file"], skip=[str(tree / "sub")])
     assert set(answers.values()) == {"skipped as asked"} and os.stat(tree / "sub").st_gid == GID
-    answers, _, _ = batch([tree / "sub/file"], mtime="+90d")
-    assert list(answers.values()) == ["left because of its age"] and os.stat(tree / "sub/file").st_gid == GID
+    answers, err, _ = batch([tree / "sub/file"], mtime="+90d")
+    assert not answers and "left because of its age" in err and os.stat(tree / "sub/file").st_gid == GID
 
 
 def test_one_that_is_gone_is_fine(batch, tmp_path):

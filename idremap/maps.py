@@ -135,10 +135,11 @@ def _conflicts(entries, allow_merge):
     for old, group in by_old.items():
         if len(group) > 1:
             problems.append(f"old id {old} is listed more than once: {_where(group)}")
-    if not allow_merge:
-        for new, group in by_new.items():
-            if len({e.old for e in group}) > 1:
-                problems.append(f"new id {new} is given to more than one old id: {_where(group)}")
+    for new, group in by_new.items():
+        if len({e.name for e in group}) > 1:             # also with allow_merge: one of them would get the other's files
+            problems.append(f"new id {new} is given to more than one name: {_where(group)}")
+        elif len({e.old for e in group}) > 1 and not allow_merge:
+            problems.append(f"new id {new} is given to more than one old id: {_where(group)}")
     for name, group in by_name.items():
         if len({e.new for e in group}) > 1:
             problems.append(f"{name} has more than one new id: {_where(group)}")

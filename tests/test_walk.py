@@ -190,7 +190,7 @@ def test_which_mounts_are_walked():
     assert why["/boot/efi"] == ("no owners on this filesystem (vfat)", False)
     assert why["/odd"][1] is True and "newfs" in why["/odd"][0]
     assert why["/var/lib/docker/volumes"] == ("container storage", False)
-    assert "/proc" not in why and "/dev/shm" not in why
+    assert "/proc" not in why and why["/dev/shm"] == ("kept in memory (tmpfs)", False)
 
 
 def test_a_directory_mounted_onto_itself_is_walked():

@@ -2,8 +2,8 @@
 
 ```
 old,new,name
-30001,1200001,alice
-30002,1200002,bob
+30001,70001,alice
+30002,70002,bob
 ```
 
 `name` is the username, such as `alice`, and not the person's full name. In
@@ -46,7 +46,9 @@ idremap map verify --uid-map uids.csv --gid-map gids.csv
 `map check` refuses a map that has:
 
 - an old id listed twice, or a name with two new ids
-- two old ids that become one new id, unless you pass `--allow-merge`
+- two old ids that become one new id, unless you pass `--allow-merge` and
+  both have the same name. One new id for two names is always refused,
+  because one of them would get the other's files
 - a new id that is also an old id with a new number of its own. Running
   twice would then give files to the wrong person
 - an id outside the ranges you set as valid, or one you marked as protected
@@ -71,6 +73,21 @@ ranges, such as `700, 1000-65533`:
   anything else is refused. The default is 1000 and up. Set your own ranges
   if you can: a tight range catches typing mistakes and swapped columns.
 - `protected_uids`, `protected_gids`: never allowed, on either side.
+
+### Choosing new ids
+
+Linux gives users ranges of ids for their containers, in `/etc/subuid` and
+`/etc/subgid`. Inside a container of their own, they can act as any id in
+their range. Most distributions start these at 100000 and give each user
+65,536, so with 17 local users they already reach 1,200,000. If somebody's
+new id is in such a range, another user can open their files.
+
+So look at both files on your hosts before you choose new ids, and stay
+below 100000 or outside the ranges. `local` and `tree` look at them too, on
+the host where they run: an id in a range is left alone, and that is a
+problem. Other hosts that mount the same storage are not checked.
+
+### Low and reserved ids
 
 Low ids are often local accounts too. See [One number, two
 accounts](lessons.md#one-number-two-accounts).

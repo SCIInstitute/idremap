@@ -54,6 +54,7 @@ class Config:
     volumes: list | None = None
     volume_skip: list | None = None
     max_catalog_age: int = 8                 # days. Leaves room for a weekly full scan
+    max_backlog: int = 10_000                # changes that the accelerator saw and the catalog doesn't have yet
     queries: int = 8
     agent_dir: str | None = None
     agent_hosts: str | None = None
@@ -73,7 +74,7 @@ class Config:
 PATHS = ("uid_map", "gid_map", "records", "inventory")
 TUNING = {"jobs": (1, None), "disk_jobs": (1, None), "max_disks": (1, None), "timeout": (1, None), "nice": (0, 19)}
 NUMBERS = {**TUNING, "tree_jobs": (1, None), "tree_timeout": (1, None), "forks": (1, None),
-           "connect_timeout": (1, None), "max_catalog_age": (1, None),
+           "connect_timeout": (1, None), "max_catalog_age": (1, None), "max_backlog": (0, None),
            "queries": (1, None), "workers_per_agent": (1, None), "batch_size": (1, None), "poll": (1, None),
            "verify_days": (1, None)}
 LISTS = {"skip": "directories", "tree_skip": "directories", "snapshot_dirs": "directory names",
@@ -133,7 +134,7 @@ def _from_text(name, text, where):
         return YES_NO[text.lower()]
     if name in NUMBERS and text.isdecimal():
         return int(text)
-    return text.split(",") if name in LISTS else text
+    return [part.strip() for part in text.split(",")] if name in LISTS else text
 
 
 def _check(name, value, where):

@@ -40,8 +40,8 @@ def host_names(text, exclude):
     typos = sorted(set(unwanted) - set(wanted))
     if typos:
         raise FleetError(f"to be left out, but not in the list of hosts: {', '.join(typos)}")
-    never = set(_words(exclude or ""))
-    typed = {word for word in re.split(r"[,\s]+", exclude or "") if not word.startswith("@")}
+    never = {word.removeprefix("!") for word in _words(exclude or "")}        # "!web3" means the same there
+    typed = {word.removeprefix("!") for word in re.split(r"[,\s]+", exclude or "") if not word.startswith("@")}
     strangers = sorted((never & typed) - set(wanted))         # a file can only hold host names, so nothing to say there
     if strangers:
         print(f"warning: if {' or '.join(strangers)} is a group, its hosts are NOT left out, because ssh knows no "

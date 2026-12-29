@@ -82,7 +82,8 @@ def test_two_old_ids_to_one_new_id_is_refused(load):
 
 
 def test_two_old_ids_to_one_new_id_can_be_allowed(load):
-    assert load(MERGE, allow_merge=True).changes == {30001: 1200001, 30002: 1200001}
+    same = MERGE.replace("bob", "alice")
+    assert load(same, allow_merge=True).changes == {30001: 1200001, 30002: 1200001}
 
 
 def test_one_name_cannot_have_two_new_ids(load):

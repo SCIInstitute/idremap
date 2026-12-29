@@ -34,8 +34,9 @@ class StarfishError(Exception):
     pass
 
 
-def fits(command):
-    return len(os.fsencode(shlex.join(command))) < LONGEST
+def fits(command, via="ssh"):
+    """Ansible gets it as JSON, where quotes take more room."""
+    return len(json.dumps({"argv": command}) if via == "ansible" else os.fsencode(shlex.join(command))) < LONGEST
 
 
 class Starfish:
@@ -48,7 +49,7 @@ class Starfish:
         if config.sf_via == "ansible":
             if not self.host:
                 raise StarfishError("sf_via = 'ansible' needs sf_host")
-            if matching(self.host, config) != [self.host]:
+            if matching(self.host, config, exclude=False, via="ansible") != [self.host]:
                 raise StarfishError(f"sf_host has to be a single host, and {self.host} is not")
 
     def ask(self, *args):
@@ -72,7 +73,7 @@ class Starfish:
     def _run(self, command):
         timeout = self.config.timeout
         if self.host and self.config.sf_via == "ansible":
-            if not fits(command):
+            if not fits(command, "ansible"):
                 raise StarfishError(TOO_LONG.format(self.host))
             return run_command(self.host, command, self.config, timeout)
         if self.host:
@@ -138,11 +139,17 @@ def age_filter(ages, now):
 
 
 def selection(skip, ages, now):
-    """The filters for ages and skipped directories. Questions and jobs both use this, so they agree."""
+    """The filters for ages and skipped directories. Questions and jobs both use this, so they agree. Those that don't
+    ask for one type need no_folders() too."""
     args = age_filter(ages, now)
     for path in skip:
         args += ["--not", "--ppath-re", f"^{re.escape(path)}(/|$)"]
     return args
+
+
+def no_folders(ages):
+    """With an age, directories wait for the run without one, as in walk.py: see Rules.age_fits() there."""
+    return ["--not", "--type", "d"] if any(ages.values()) else []
 
 
 def _itself(sf, volume, path, skip, ids, ages, now):
@@ -153,6 +160,8 @@ def _itself(sf, volume, path, skip, ids, ages, now):
         raise StarfishError(f"{path} is to be skipped, but Starfish doesn't know it")
     uid, gid, kind, *times = map(int, row)
     if uid not in ids.get("uid", ()) and gid not in ids.get("gid", ()):
+        return None
+    if LETTERS[kind] == "d" and any(ages.values()):
         return None
     if any(path.startswith(other + "/") for other in skip):
         return None                          # inside another one
@@ -170,7 +179,7 @@ def catalog_date(sf, volume, monitor):
     best = ("scheduled", None, None)
     for type_ in FULL_SCANS:
         for scan in sf.ask_list("scan", "list", f"{volume}:", "--type", type_, "--state", "done",
-                                "--sort-by=-creation_time", "-n", "20"):
+                                "--sort-by=-creation_time", "-n", "5000"):
             try:
                 # The start of the scan: what changed after that may have been missed.
                 if scan["crawler_options"]["startpoints"] == [""] and (not best[1] or scan["creation_time"] > best[1]):
@@ -188,7 +197,7 @@ def catalog_date(sf, volume, monitor):
     return best
 
 
-def count(sf, volume, monitor, ids, skip, ages, max_age, pool, now):
+def count(sf, volume, monitor, ids, skip, ages, max_age, pool, now, max_backlog):
     """What one volume has on old ids. ids: {"uid": set, "gid": set}. pool runs the queries."""
     result = {"complete": False, "problems": [], "catalog": None, "skipped": [], "entries": 0,
               "types": dict.fromkeys(TYPES.values(), 0), "uid": {}, "gid": {}, "pairs": [],
@@ -203,6 +212,9 @@ def count(sf, volume, monitor, ids, skip, ages, max_age, pool, now):
         elif now - date > max_age * DAY:
             problems.append(f"the last full scan is {(now - date) / DAY:.1f} days old, and the limit is {max_age} "
                             "(--max-catalog-age)")
+        if waiting and waiting > max_backlog:
+            problems.append(f"{plural(waiting, 'change')} still being loaded into its catalog, and the limit is "
+                            f"{max_backlog:,} (--max-backlog)")
 
         take_off = []
         for path in skip:
@@ -217,7 +229,7 @@ def count(sf, volume, monitor, ids, skip, ages, max_age, pool, now):
             wanted = sorted(wanted)
             for part in (wanted[n:n + AT_ONCE] for n in range(0, len(wanted), AT_ONCE)):
                 chosen = [x for i in part for x in (f"--{id_kind}", str(i))]
-                for t in TYPES:
+                for t in TYPES if not any(ages.values()) else [t for t in TYPES if t != "d"]:
                     jobs.append((t, id_kind, set(part), pool.submit(
                         sf.ask, "query", f"{volume}:", *chosen, *select, "--type", t, "--group-by", "uid,gid",
                         "--json", "--minify-json")))
@@ -250,11 +262,12 @@ def count(sf, volume, monitor, ids, skip, ages, max_age, pool, now):
     return result
 
 
-def count_all(sf, volumes, ids, skips, ages, max_age, now):
+def count_all(sf, volumes, ids, skips, ages, max_age, now, max_backlog):
     """{volume: result}"""
     monitors = sf.monitors()
     with ThreadPoolExecutor() as pool, ThreadPoolExecutor(max(1, len(volumes))) as each:
-        jobs = {v: each.submit(count, sf, v, monitors.get(v), ids, skips.get(v, []), ages, max_age, pool, now)
+        jobs = {v: each.submit(count, sf, v, monitors.get(v), ids, skips.get(v, []), ages, max_age, pool, now,
+                               max_backlog)
                 for v in volumes}
         return {v: job.result() for v, job in jobs.items()}
 

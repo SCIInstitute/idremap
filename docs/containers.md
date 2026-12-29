@@ -42,10 +42,10 @@ shows where an old id is:
   file, for example in a home directory with root squash, it counts as
   `NOT CHECKED`. Search that project with `--files` on a host that has no
   root squash for it.
-- **It doesn't see** accounts baked into an image that no container uses by
-  name, stopped containers of ordinary users with their own (rootless)
-  Podman or Docker, and settings that exist only in a Kubernetes cluster.
-  For the last one, look for `runAsUser`, `runAsGroup`, `fsGroup` and
-  `supplementalGroups` in `kubectl get pods -A -o yaml`. `fsGroup` matters
-  most: Kubernetes can give it to every file on a volume each time a pod
-  starts.
+- **It doesn't see** files inside named Docker volumes, accounts baked into
+  an image that no container uses by name, stopped containers of ordinary
+  users with their own (rootless) Podman or Docker, and settings that exist
+  only in a Kubernetes cluster. For the last one, look for `runAsUser`,
+  `runAsGroup`, `fsGroup` and `supplementalGroups` in
+  `kubectl get pods -A -o yaml`. `fsGroup` matters most: Kubernetes can give
+  it to every file on a volume each time a pod starts.

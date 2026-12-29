@@ -16,19 +16,12 @@ class InstallError(Exception):
 
 def install(folder, run, script, job):
     """Write folder/run/idremap-walk.py and job.json. Never replaces an earlier run, which may still be in use."""
+    # The agents run this as root. Whoever can write to it, or rename a directory above it, would be root too. The jobs
+    # use the path as it was given, so a link in it could lead somewhere else by then.
+    folder = os.path.abspath(folder)
+    _check(folder)
     _make(folder)
-    # The agents run this as root. Whoever can write to it, or rename a directory above it, would be root too.
-    path = os.path.realpath(folder)
-    while True:
-        st = os.stat(path)
-        if st.st_uid not in (0, os.geteuid()):
-            raise InstallError(f"{path} belongs to uid {st.st_uid}, and the agents would run a script from it as root")
-        if st.st_mode & 0o022 and not (st.st_mode & stat.S_ISVTX and path != os.path.realpath(folder)):
-            raise InstallError(f"others can write to {path}, and the agents would run a script from it as root")
-        if path == "/":
-            break
-        path = os.path.dirname(path)
-
+    _check(folder)
     here = os.path.join(folder, run)
     os.mkdir(here)
     os.chmod(here, 0o755)
@@ -38,6 +31,25 @@ def install(folder, run, script, job):
             f.write(text)
             f.flush()
             os.fsync(f.fileno())
+
+
+def _check(folder):
+    """The directory and everything above it, as far as it is there."""
+    path = folder
+    while True:
+        if os.path.islink(path):
+            raise InstallError(f"{path} is a link. Use the real path, {os.path.realpath(folder)}")
+        if not os.path.exists(path):
+            path = os.path.dirname(path)
+            continue
+        st = os.stat(path)
+        if st.st_uid not in (0, os.geteuid()):
+            raise InstallError(f"{path} belongs to uid {st.st_uid}, and the agents would run a script from it as root")
+        if st.st_mode & 0o022 and not (st.st_mode & stat.S_ISVTX and path != folder):
+            raise InstallError(f"others can write to {path}, and the agents would run a script from it as root")
+        if path == "/":
+            return
+        path = os.path.dirname(path)
 
 
 def _make(folder):

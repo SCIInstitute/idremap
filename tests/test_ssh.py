@@ -61,7 +61,10 @@ def ssh(tmp_path, idremap):
 
     def _ssh(*args, become="env:PW", password="s3cret pass", **env):
         return idremap(*args, "--roots", tmp_path / "tree", "--become", become, uid=OTHER, PW=password,
-                       PATH=f"{tmp_path}/bin:{os.environ['PATH']}", **env)
+                       PATH=f"{tmp_path}/bin:{os.environ['PATH']}", **{**home, **env})
+    # A login shell reads the settings of whoever tests this, and those can put the real sudo first in the PATH.
+    (tmp_path / "home").mkdir()
+    home = dict.fromkeys(("HOME", "XDG_CONFIG_HOME", "ZDOTDIR"), str(tmp_path / "home"))
     return _ssh
 
 

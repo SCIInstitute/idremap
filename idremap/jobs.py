@@ -10,7 +10,7 @@ import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
 
-from .starfish import AT_ONCE, TOO_LONG, StarfishError, fits, selection
+from .starfish import AT_ONCE, TOO_LONG, StarfishError, fits, no_folders, selection
 from .words import plural, progress
 
 FIRST = 100          # entries in the small job that has to succeed before the rest starts
@@ -56,7 +56,8 @@ class Jobs:
         """`counted` is what count_all() found with the same ids, skips, ages and now. Adds jobs, done, failed and
         problems to each volume. One job at a time on a volume, volumes side by side."""
         with ThreadPoolExecutor(max(1, len(counted))) as pool:
-            running = [pool.submit(self._volume, v, r, ids, selection(skips.get(v, []), ages, now))
+            running = [pool.submit(self._volume, v, r, ids,
+                                   [*selection(skips.get(v, []), ages, now), *no_folders(ages)])
                        for v, r in counted.items()]
             try:
                 for r in running:
@@ -69,13 +70,14 @@ class Jobs:
 
     def _volume(self, volume, r, ids, select):
         name = f"idremap-{self.run}-{re.sub(r'[^A-Za-z0-9_.-]', '_', volume)}"
+        worked = False
         try:
             todo = parts(r["pairs"], ids)
             # The last part has to name every old uid. Better to know that before the first one was changed.
-            if self.sf.host and not all(fits([self.command, *filters, *select, "x" * 1000]) for filters, _ in todo):
+            if self.sf.host and not all(fits([self.command, *filters, *select, "x" * 1000], self.config.sf_via) for filters, _ in todo):
                 raise StarfishError(TOO_LONG.format(self.sf.host))
             for filters, entries in todo:
-                sizes = [FIRST, None] if entries > FIRST and not r["jobs"] else [None]
+                sizes = [FIRST, None] if entries > FIRST and not worked else [None]
                 for limit in sizes:
                     job = self._job(volume, name, [*filters, *select], limit, {j["id"] for j in r["jobs"]})
                     r["jobs"].append(job)
@@ -83,11 +85,15 @@ class Jobs:
                         r["failed"] = 0         # the full job tried what failed in the small one again
                     r["failed"] += job["failed"]
                     self.on_job(volume, job)
+                    worked = worked or job["done"] > 0
                     if not job["ok"]:
                         r["problems"] += job["problems"]
-                    if limit and job["refused"]:
+                    elif not job["done"]:
+                        r["problems"].append(f"job {job['id']} found nothing to work on, though the catalog had "
+                                             f"{plural(entries, 'entry', 'entries')} for it")
+                    if job["refused"]:
                         r["problems"].append(f"a first job with {limit} entries did not work, so the rest was not "
-                                             "started")
+                                             "started" if limit else "nothing more was started on this volume")
                         return
         except StarfishError as e:
             r["problems"].append(str(e))
@@ -178,7 +184,7 @@ class _NotStarted(StarfishError):
 
 def explain(why, example):
     hint = next((f" ({h})" for text, h in HINTS.items() if text in why), "")
-    return why + hint + (f", for example {example}" if example else "")
+    return (why + hint + (f", for example {example}" if example else "")).replace("\n", "\\n")
 
 
 def reasons(issues):

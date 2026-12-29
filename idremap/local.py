@@ -44,6 +44,8 @@ def events_from(lines, on_file, on_progress=None):
             event = json.loads(line)
         except ValueError:                   # cut off or damaged: stop here, so it counts as not complete
             return
+        if type(event) is not dict or type(event.get("event")) is not str:
+            return
         if event["event"] == "file" and "uses" not in event:
             if on_file:
                 on_file(event)
@@ -51,7 +53,19 @@ def events_from(lines, on_file, on_progress=None):
             if on_progress:
                 on_progress(event)
         else:
-            yield event
+            yield _on_one_line(event)
+
+
+def _on_one_line(value):
+    """A name can hold a line break, and then a part of it would look like a line of ours. The lists of files keep names
+    as they are."""
+    if type(value) is str:
+        return value.replace("\n", "\\n")
+    if type(value) is list:
+        return [_on_one_line(v) for v in value]
+    if type(value) is dict:
+        return {_on_one_line(k): _on_one_line(v) for k, v in value.items()}
+    return value
 
 
 def summarize(events):

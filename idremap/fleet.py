@@ -11,6 +11,7 @@ import json
 import os
 import re
 import shlex
+import signal
 import subprocess
 import sys
 import tempfile
@@ -52,13 +53,14 @@ print("idremap: installed")
 """
 
 
-def matching(pattern, config):
-    """The names of the hosts to use. A name or group that doesn't exist is an error, also in exclude_hosts."""
-    if config.via == "ssh":
-        return ssh.host_names(pattern, config.exclude_hosts)
+def matching(pattern, config, exclude=True, via=None):
+    """The names of the hosts to use. A name or group that doesn't exist is an error, also in exclude_hosts.
+    exclude_hosts is for commands that go to many hosts, and not for a host that a setting names for one purpose."""
+    if (via or config.via) == "ssh":
+        return ssh.host_names(pattern, config.exclude_hosts if exclude else None)
     command = ["ansible", pattern, "--list-hosts", *_inventory(config)]
-    if config.exclude_hosts:
-        left_out = [x.strip() for x in config.exclude_hosts.replace(":", ",").split(",") if x.strip()]
+    if config.exclude_hosts and exclude:
+        left_out = [x.strip().removeprefix("!") for x in config.exclude_hosts.replace(":", ",").split(",") if x.strip()]
         command += ["--limit", ",".join(["all", *("!" + x for x in left_out)])]
     detail(f"running: {shlex.join(command)}")
     try:
@@ -101,18 +103,25 @@ def job_key(job):
 
 
 def _status(folder):
-    """{"silent": hosts that did not answer last time, "done": {job key: {host: when}}}. Damaged is the same as
-    empty: then a host is only done once more."""
+    """{"silent": hosts that did not answer last time, "done": {job key: {host: when}}}"""
     try:
         with open(os.path.join(folder, STATUS)) as f:
             data = json.load(f)
         return {"silent": sorted(set(data["silent"])), "done": {k: dict(v.items()) for k, v in data["done"].items()}}
-    except (OSError, ValueError, TypeError, AttributeError, KeyError):
+    except FileNotFoundError:
         return {"silent": [], "done": {}}
+    except (OSError, ValueError, TypeError, AttributeError, KeyError) as e:
+        why = e.strerror if isinstance(e, OSError) else "it is damaged"
+        raise FleetError(f"can't read {os.path.join(folder, STATUS)}, which says what is done already: {why}. Use the "
+                         "account that wrote it, or another --records directory") from None
 
 
 def silent_before(folder):
-    return set(_status(folder)["silent"])
+    """This only decides the order, so here a file that can't be read is the same as none."""
+    try:
+        return set(_status(folder)["silent"])
+    except FleetError:
+        return set()
 
 
 def done_before(folder, key):
@@ -200,8 +209,23 @@ def _run_script(hosts, text, config, folder, on_done):
             except KeyboardInterrupt:
                 ansible.wait()
                 print("interrupted: it may still be running on the hosts without a result", file=sys.stderr)
+            except BaseException:            # such as a full disk here. Nobody would read what the other hosts say
+                _stop(ansible)
+                print(f"stopped. It may still be running on the hosts without a result: {' '.join(waiting)}",
+                      file=sys.stderr)
+                raise
         for host in waiting:
             on_done(host, os.path.join(folder, host))
+
+
+def _stop(ansible):
+    """The way of Ctrl-C first, because then Ansible ends its own workers too."""
+    for how in (lambda: ansible.send_signal(signal.SIGINT), ansible.terminate, ansible.kill):
+        how()
+        try:
+            return ansible.wait(10)
+        except subprocess.TimeoutExpired:
+            pass
 
 
 def run_command(host, command, config, timeout):
@@ -244,7 +268,13 @@ def read_result(path, on_file, add_up=summarize):
         return _not_complete(add_up([]), "no result from this host")
     except ValueError:
         return _not_complete(add_up([]), "its result was cut off")
+    try:
+        return _summary(data, on_file, add_up)
+    except (AttributeError, KeyError, TypeError, ValueError):      # one odd host must not stop the others
+        return _not_complete(add_up([]), "its answer makes no sense")
 
+
+def _summary(data, on_file, add_up):
     # A login banner can come before the first event. After that, anything odd means it is not complete.
     lines = itertools.dropwhile(lambda line: '"event": "start"' not in line, data.get("stdout", "").splitlines())
     summary = add_up(events_from(lines, on_file))
@@ -304,7 +334,8 @@ def _reason(msg):
     folder = re.search(r'mkdir -p "` echo (.+?) `"', msg)
     where = folder[1] if folder else "on that host"
     return (f"Ansible can't use its temp folder {where}, which may belong to somebody "
-            "else, such as root. Set ANSIBLE_REMOTE_TMP to another path. If that does not help, check the login")
+            "else, such as root. --via ssh needs none. Or set ANSIBLE_REMOTE_TMP to a directory that only you can write "
+            "to, not in /tmp or /var/tmp. If that does not help, check the login")
 
 
 def _last_line(text):

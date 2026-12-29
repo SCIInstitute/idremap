@@ -42,7 +42,8 @@ example from cron with `-q`, and don't delete old groups or accounts until
   Containers and settings are not part of this.
 - `verify status` only reads what was remembered. It exits with 0 if every
   place was clean on enough days, 1 if not, and 2 if a place could never be
-  checked. `--exclude-hosts` hides hosts that no longer exist.
+  checked. `--exclude-hosts` hides hosts that no longer exist, and
+  `--exclude-places 'tree /shared/typo'` any other place.
 
 **After changing a volume, its catalog is behind.** With the scan
 accelerator, `--wait MINUTES` asks again until the volume is clean. Without
@@ -60,7 +61,8 @@ idremap verify paths       --config idremap.toml --list before.list
   `local chown` (without `--hosts`) and `tree chown` too.
 - It only looks at the paths in the list. Files made since then need a scan.
 - Paths that are gone are mentioned. If none of the paths in some place is
-  there, it is probably not mounted, and the exit status is 2.
+  there, or if only the disk of the host itself is there, the storage is
+  probably not mounted, and the exit status is 2.
 
 ## A report
 
@@ -80,15 +82,20 @@ records directory, so it needs no root, no hosts and no Starfish.
   that many.
 - An entry is counted again each time a run changes it, for example first
   its user and later its group.
-- What is left comes from `verify run`. If something was changed after the
-  last look, the report says so.
-- `--days`, `--acls` and `--exclude-hosts` work as for `verify status`. `-v`
-  adds the names of the hosts that a run did not finish, and `--json` has
-  everything.
+- What is left comes from `verify run`. If a run changed something in a
+  place, or could not finish there, and nobody has looked at that place
+  since, the report names it and exits with 2. A look at another place
+  doesn't count, also if both show the same storage.
+- `--days`, `--acls`, `--exclude-hosts` and `--exclude-places` work as for
+  `verify status`. `-v` adds the names of the hosts that a run did not
+  finish, and `--json` has everything.
 - The page has names of people, groups, hosts and directories in it. Read it
   before you pass it on.
 - It exits with 0 if nothing is left and every place was clean on enough
   days, 1 if not yet, and 2 if that isn't known.
 
 If root ran some commands and you ran others, use the same `--records`
-directory for all of them. The report sees only one.
+directory for all of them. The report sees only one. Only the account that
+made a record can read it, because it has names from private directories, so
+then run `report` as root too. As root, idremap refuses a records directory
+where everybody can write, or that belongs to somebody else than you.

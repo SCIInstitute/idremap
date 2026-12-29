@@ -1,5 +1,5 @@
 # Made-up accounts. Every old id must be unique, and a new id must not be another row's old id.
 old,new,name
-30001,1200001,alice
-30002,1200002,bob
-30003,1200003,carol
+30001,70001,alice
+30002,70002,bob
+30003,70003,carol

@@ -14,6 +14,7 @@ Job:    uid, gid    {"old id": name}
         files       directories to search for compose files and the like
         engines     commands to ask (docker and podman)
 """
+import errno
 import fnmatch
 import io
 import json
@@ -21,6 +22,7 @@ import os
 import pwd
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
@@ -32,6 +34,7 @@ YAML = ("*.yml", "*.yaml")                   # in a directory to search, for Kub
 CONTAINER = re.compile(r"(?:^|[/-])([0-9a-f]{64})(?:\.scope|/|$)", re.M)
 LIST = re.compile(r"^(\s*)(?:- )?(?:group_add|supplementalGroups):\s*(?:#.*)?$")
 VARIABLE = re.compile(r"\$\{?([A-Za-z_]\w*)")
+LONG = 4096                                  # characters. A longer line is data, and searching it can take hours
 BIGGEST = 5_000_000                          # bytes. No file that somebody wrote by hand is longer
 
 ONE = r"[\"']?(\d+)(?![\w.])"
@@ -47,6 +50,10 @@ PATTERNS = [(re.compile(pattern), kinds) for pattern, kinds in (
     (r"\b(?:useradd|adduser|groupadd|addgroup)\b[^&|;]*?\s(?:-g|--gid)[\s=]*" + ONE, ("gid",)),
     (r"\bchown\b[^&|;]*?\s" + PAIR, ("uid", "gid")),
     (r"--chown=" + PAIR, ("uid", "gid")),
+    (r"(?:\bchown\b[^&|;]*?\s|--chown=)[\"']?[\w.-]*:(\d+)(?![\w.])", ("gid",)),                # chown :1, chown app:1
+    (r"\bchgrp\b[^&|;]*?\s" + ONE, ("gid",)),
+    (r"\busermod\b[^&|;]*?\s(?:-u|--uid)[\s=]*" + ONE, ("uid",)),
+    (r"\b(?:usermod|groupmod)\b[^&|;]*?\s(?:-g|--gid)[\s=]*" + ONE, ("gid",)),
     (r"\b(?:docker|podman)\b.*?\s-u[\s=]*" + PAIR, ("uid", "gid")))]
 INLINE = re.compile(r"(?:group_add|supplementalGroups)[\"']?\s*:\s*\[([^\]]*)\]")
 
@@ -86,7 +93,7 @@ def in_text(text, wanted):
     """The old ids in one file: [{"kind", "old", "name", "line"}], and [(line, variables that decide on a user)]."""
     uses, variables, inside = [], [], None
     for number, line in enumerate(text.splitlines(), 1):
-        if not line.strip() or line.lstrip().startswith("#"):
+        if len(line) > LONG or not line.strip() or line.lstrip().startswith("#"):
             continue
         indent = len(line) - len(line.lstrip())
         item = re.match(r"\s*-\s*" + ONE, line)
@@ -131,6 +138,9 @@ class Files:
             return
         if len(text) == BIGGEST:
             self.not_checked(path, "very long, so only the first part was looked at", problem=False)
+        long = sum(len(line) > LONG for line in text.splitlines())
+        if long:
+            self.not_checked(path, f"{long} of its lines {'is' if long == 1 else 'are'} very long and left out", problem=False)
         uses, variables = in_text(text, self.wanted)
         if uses:
             emit("file", path=path, uses=uses)
@@ -142,7 +152,10 @@ class Files:
     @staticmethod
     def _read(path, missing=None):
         try:
-            with open(path, errors="replace") as f:
+            # O_NONBLOCK: opening a pipe waits until somebody writes to it.
+            with open(os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY), errors="replace") as f:
+                if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                    raise OSError(errno.EINVAL, "not a regular file")
                 return f.read(BIGGEST)
         except FileNotFoundError:
             if missing is None:
@@ -252,6 +265,21 @@ def user_of(engine, container, setting):
     return user, group or gid
 
 
+def group_of(engine, container, group):
+    """The number of an extra group. LookupError if the name isn't known."""
+    if str(group).isdecimal():
+        return str(group)
+    entry = engine.accounts(container, "group").get(group)
+    if not entry:
+        raise LookupError(f"it has the extra group {group}, and the id of that could not be found")
+    return entry[2]
+
+
+def is_pause(container):
+    """The container that only holds the network of a pod. Any program can have that name, so its id counts too."""
+    return container["kubernetes"] and container["commands"] == {"pause"} and set(container["uid"]) == {65535}
+
+
 def running(proc):
     """{container id: {"kubernetes": bool, "uid": ids, "gid": ids}} from the processes themselves."""
     found = {}
@@ -307,7 +335,10 @@ def look_at_engine(engine, wanted, files, processes, seen):
         except LookupError as e:
             files.not_checked(f"{engine.name} container {name}", str(e))
         for group in host.get("GroupAdd") or []:
-            uses += wanted.use("gid", group, where="extra group")
+            try:
+                uses += wanted.use("gid", group_of(engine, c["Id"], group), where="extra group")
+            except LookupError as e:
+                files.not_checked(f"{engine.name} container {name}", str(e))
         for text in config.get("Env") or []:
             key = text.partition("=")[0]
             for use in in_text(text, wanted)[0]:
@@ -353,7 +384,7 @@ def main():
     pauses = 0
     for container, now in sorted(processes.items()):
         count += 1
-        if now["kubernetes"] and now["commands"] == {"pause"}:
+        if is_pause(now):
             pauses += 1
             continue
         uses = [u for kind in ("uid", "gid") for n in sorted(now[kind]) for u in wanted.use(kind, n, where="running")]

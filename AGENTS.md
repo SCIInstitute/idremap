@@ -28,10 +28,11 @@ own copy and adapt that.
    `walk.py`), or their counts can't be compared.
 4. **Look again right before a change.** `change()` and `change_acl()` open
    the file once, compare it with what the scan saw, and never follow a
-   symbolic link. A change of owner clears setuid, setgid and capabilities,
-   so they are put back, and no signal may come in between.
+   symbolic link, also not one higher up in the path. A change of owner
+   clears setuid, setgid and capabilities, so they are put back, and no
+   signal may come in between.
 5. **Choose files by age with mtime or atime, never ctime**, because
-   changing the owner changes that.
+   changing the owner changes that. With an age, never change directories.
 6. **Say what was left out**, always: filesystems, volumes, hosts, ids.
 7. **Refuse when unsure**: a new id that is also somebody's old id, root's
    id, a local account with the same number.

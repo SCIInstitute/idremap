@@ -50,7 +50,7 @@ def _read(path, area, action):
     start, end = data[0], data[-1] if "finished" in data[-1] else None
     job = start["job"]
     run = {"what": f"{area} {action}", "started": _seconds(start["started"]),
-           "finished": _seconds(end["finished"]) if end else None, "on": None, "where": [], "states": {}, "changed": 0,
+           "finished": _seconds(end["finished"]) if end else None, "on": None, "where": [], "states": {}, "changed": 0, "touched": [],
            "too_new": 0, "lost": 0,
            "ids": {(kind, int(old), new[0]) for kind in ("uid", "gid") for old, new in job.get(kind, {}).items()}}
     if area == "sf":
@@ -62,6 +62,8 @@ def _read(path, area, action):
         result = end["result"] if end else next(iter(results.values()), None)
         run["where"] = job["roots"]
         run["states"] = {root: _state(result) for root in job["roots"]}
+        run["touched"] = [f"tree {root}" for root in job["roots"] if not result or result["changed"]
+                          or not result["complete"]]
         results = {"": result} if result else {}
     elif start.get("hosts"):
         run["where"] = start["hosts"]
@@ -71,6 +73,9 @@ def _read(path, area, action):
         where = result and result["host"] or "one host"
         run["where"], run["states"] = [where], {where: _state(result)}
         results = {where: result} if result else {}
+    if area == "local":
+        run["touched"] = [f"host {h}" for h in run["where"] if not results.get(h) or results[h]["changed"]
+                          or not results[h]["complete"]]
     for r in results.values():
         run["changed"] += r["changed"]
         run["too_new"] += r["too_new"]
@@ -92,6 +97,7 @@ def _add_volumes(run, data, end):
         if r["entries"] or not r["complete"]:
             run["where"].append(volume)
             run["states"][volume] = DONE if r["complete"] else PARTLY if r["done"] else NOT_DONE
+            run["touched"].append(f"volume {volume}")
         run["changed"] += r["done"]
 
 

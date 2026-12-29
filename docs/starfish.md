@@ -25,6 +25,9 @@ If plain `sf` doesn't work over there, put its full path in `--sf-command`.
   started. A volume whose catalog is older than 8 days
   (`--max-catalog-age`), or that never had a full scan, is `NOT CERTAIN`. An
   `mtime` scan doesn't count, because it doesn't notice a changed owner.
+  With the accelerator, a volume with more than 10,000 changes still to be
+  loaded (`--max-backlog`) is `NOT CERTAIN` too.
+- With `--mtime` or `--atime`, directories are [left out](hosts.md).
 - A failed query is `NOT CERTAIN`, never zero.
 - It looks at every volume. `--volumes A,B` picks some, and the output names
   the others. Leave out volumes that are only a copy of another one.
@@ -78,19 +81,22 @@ ways:
   reached, nothing is started.
 
 The agents run that script as root, so idremap refuses a directory where
-others can write. Each run gets its own subdirectory, and earlier ones are
-never changed. You can delete old ones once their jobs are done. The agents
-need Python 3.9 or newer (`--python`), and a mount without root squash.
+others can write, or a path with a link in it. Each run gets its own
+subdirectory, and earlier ones are never changed. You can delete old ones
+once their jobs are done. The agents need Python 3.9 or newer (`--python`),
+and a mount without root squash.
 
 What it does:
 
 - It counts first, exactly like the dry run. A volume whose count is not
   certain, for example because its catalog is too old, gets no jobs.
-- Each volume starts with a small job of 100 entries. If any of those is
-  refused, for example because of root squash, the rest of that volume is
-  not started.
+- Each volume starts with a small job of 100 entries, until one has worked.
+  If any of those is refused, for example because of root squash, the rest
+  of that volume is not started.
 - Right before a change, the script looks at the file itself. One that is no
-  longer on an old id is left alone.
+  longer on an old id is left alone. One that was read or changed since the
+  scan, in a run with an age, counts as failed. So does one in a directory
+  that a user replaced by a link.
 - Symbolic links, setuid, setgid and file capabilities are handled as they
   are for local disks.
 - Volumes are worked on side by side. `--workers-per-agent N` sets the

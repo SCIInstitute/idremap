@@ -12,7 +12,7 @@ import pytest
 
 from idremap import walk
 from idremap.cli import _silent, _skipped
-from idremap.fleet import (done_before, host_times, job_key, read_result, remember_done, remember_times,
+from idremap.fleet import (FleetError, done_before, host_times, job_key, read_result, remember_done, remember_times,
                            silent_before)
 
 UID = os.getuid()
@@ -228,9 +228,11 @@ def test_done_is_taken_back_when_something_turns_up_but_not_when_the_host_is_dow
 
 
 @pytest.mark.parametrize("text", ["", "[1]", '{"silent": 5, "done": [1]}', '{"done": {"k": 5}}'])
-def test_a_damaged_file_means_nothing_is_done(tmp_path, text):
+def test_a_damaged_file_is_not_the_same_as_nothing_done(tmp_path, text):
     (tmp_path / "host-status.json").write_text(text)
-    assert done_before(tmp_path, "k") == set() and silent_before(tmp_path) == set()
+    with pytest.raises(FleetError, match="damaged"):
+        done_before(tmp_path, "k")
+    assert silent_before(tmp_path) == set()                       # that only decides the order
 
 
 def test_the_key_follows_what_is_looked_for_and_not_how():

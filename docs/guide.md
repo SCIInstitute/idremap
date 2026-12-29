@@ -147,19 +147,20 @@ See [The id maps](maps.md).
 
 ```
 old,new,name
-30001,1200001,alice
+30001,70001,alice
 ```
 
 - `name` is the **username** (`alice`, not Alice Smith), and in the list of
   groups the name of the group. It is what you give to `--users` and
   `--groups`.
 - List **every old id a person ever had**, also for people who left. Their
-  files are still there. Two old ids that become one new id need
-  `allow_merge = true` in the settings.
+  files are still there. If one person has two old ids that become one new
+  id, set `allow_merge = true`. Both lines need the same name.
 - Leave people in after they have their new id. Otherwise the files that
   were missed are never looked for again.
-- New ids must be free: nobody else's, and not in the range that hosts give
-  to local accounts.
+- New ids must be free: nobody else's, not in the range that hosts give to
+  local accounts, and [not in the ranges for
+  containers](maps.md#choosing-new-ids) in `/etc/subuid` and `/etc/subgid`.
 
 Put what never changes in a settings file, `idremap.toml`.
 [`examples/idremap.toml`](../examples/idremap.toml) has every setting.
@@ -168,7 +169,7 @@ Put what never changes in a settings file, `idremap.toml`.
 uid_map = "uids.csv"
 gid_map = "gids.csv"
 valid_old_uids = "20000-39999"
-valid_new_uids = "1200000-1299999"
+valid_new_uids = "70000-99999"
 exclude_hosts = "windows,selfmanaged"
 sf_host = "starfish.example.org"
 agent_dir = "/shared/idremap"
@@ -317,7 +318,8 @@ each batch:
 
 **Find out which groups are in use.** Count twice, once with everything and
 once with only the old files. If both give the same number of files, nobody
-read or changed one in that time:
+read or changed one in that time. Don't compare the directories: with an age
+they are always left out.
 
 ```
 idremap sf chown --dry-run --config idremap.toml --groups lab
@@ -363,10 +365,12 @@ idremap sf chown --dry-run --config idremap.toml --users carol \
     --mtime=+90d --atime=+90d
 ```
 
-This takes only files that were neither changed nor read for 90 days.
-**There is a price:** until the account changes too, those files belong to
-an id that isn't theirs, so carol can't open the private ones. Tell people,
-keep this period short, and skip it if the window is long enough without it.
+This takes only files that were neither changed nor read for 90 days, and no
+directories. A directory can look old while people work in it every day, so
+directories wait for the run in the window. **There is a price:** until the
+account changes too, those files belong to an id that isn't theirs, so carol
+can't open the private ones. Tell people, keep this period short, and skip
+it if the window is long enough without it.
 
 ## 8. The window for active people
 
@@ -453,5 +457,7 @@ Only when `verify status` is happy. You don't have to wait for everything:
 - put quotas and backup schedules back
 - write the closing report:
   `idremap report --config idremap.toml > report.md`
+- **never give an old id to somebody new.** Snapshots, backups and tapes
+  still have files on it, and whoever has the id could read them
 - **keep** the maps and `idremap-records`. When a tape from years ago is
   restored, someone will need them

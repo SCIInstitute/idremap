@@ -239,7 +239,7 @@ def test_never_more_questions_at_once_than_asked_for(monkeypatch):
         return subprocess.CompletedProcess(command, 0, "[]", "")
     monkeypatch.setattr(starfish.subprocess, "run", run)
     s = starfish.Starfish(Config(queries=2))
-    starfish.count_all(s, [f"v{n}" for n in range(9)], {"uid": {30001}}, {}, {}, 8, time.time())
+    starfish.count_all(s, [f"v{n}" for n in range(9)], {"uid": {30001}}, {}, {}, 8, time.time(), 0)
     assert most[0] == 2
 
 

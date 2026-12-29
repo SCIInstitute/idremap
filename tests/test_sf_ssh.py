@@ -42,7 +42,7 @@ def test_from_another_host_over_ssh(sf, over_ssh, tmp_path, shell):
         pytest.skip(f"no {shell} here")
     args, data = odd_names()
     here, there = sf(*args, data=data), over_ssh(*args, "--sf-host", "starfish.example.org", shell=shell, data=data)
-    assert there.stderr == "" and volumes(there)["data"]["entries"] == volumes(here)["data"]["entries"] == 9
+    assert there.stderr == "" and volumes(there)["data"]["entries"] == volumes(here)["data"]["entries"] == 6   # not the 3 directories
     assert "BatchMode=yes" in (tmp_path / "ssh.log").read_text()
 
 

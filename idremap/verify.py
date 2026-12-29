@@ -11,7 +11,10 @@ import json
 import os
 import time
 from concurrent.futures import ThreadPoolExecutor
+from functools import lru_cache
 from itertools import islice
+
+from .walk import not_mounted
 
 HISTORY = "verify.jsonl"
 CLEAN, FOUND, NOT_KNOWN = "clean", "found", "not known"
@@ -24,7 +27,7 @@ class VerifyError(Exception):
 
 def history_key(maps, config):
     """Clean days only add up if they were about the same ids, with the same directories left out."""
-    what = [maps, *(sorted(x or []) for x in (config.skip, config.tree_skip, config.volume_skip, config.snapshot_dirs)),
+    what = [{kind: sorted(found) for kind, found in maps.items()}, *(sorted(x or []) for x in (config.skip, config.tree_skip, config.volume_skip, config.snapshot_dirs)),
             config.skip_missing_disks, *(["acls"] if config.verify_acls else [])]
     return hashlib.sha256(json.dumps(what, sort_keys=True).encode()).hexdigest()[:16]
 
@@ -34,7 +37,9 @@ def remember(folder, key, places, now):
     found. "seen" is the moment the answer is about, which for a volume is
     the date of its catalog: asking the same catalog on three days is still one day."""
     os.makedirs(folder, exist_ok=True)
-    with open(os.path.join(folder, HISTORY), "a") as f:
+    # O_NOFOLLOW: with a link in its place, root would write to some other file.
+    fd = os.open(os.path.join(folder, HISTORY), os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    with open(fd, "a") as f:
         f.write("".join(json.dumps({"key": key, "looked": int(now), **p}) + "\n" for p in places))
         f.flush()
         os.fsync(f.fileno())
@@ -65,11 +70,14 @@ def _looks(folder, key):
 
 
 def standing(folder, key):
-    """{place: {"state", "entries", "looked": the last time, "days": clean days since something was found}}"""
+    """{place: {"state", "entries", "looked": the last time, "known": the last time that gave an answer, "days": clean
+    days since something was found}}"""
     places = {}
     for look in _looks(folder, key):
-        now = places.setdefault(look["place"], {"days": set()})
+        now = places.setdefault(look["place"], {"days": set(), "known": 0})
         now.update({k: look[k] for k in ("state", "entries", "looked")})
+        if look["state"] != NOT_KNOWN:
+            now["known"] = look["looked"]
         if look["state"] == CLEAN:
             now["days"].add(look["day"])
         elif look["state"] == FOUND:
@@ -110,7 +118,7 @@ def look_at_paths(file, ids, workers=16):
     """Look at every path of a list on the disk itself. ids: {"uid": old ids, "gid": old ids}."""
     result = {"paths": 0, "looked_at": 0, "on_old_ids": 0, "gone": 0, "examples": [], "gone_examples": [], "errors": {},
               "not_there": []}
-    there = {}                               # {start of the path: [paths, gone]}
+    there, not_there = {}, set()             # {start of the path: [paths, gone]}, and volumes that aren't mounted
     with open(file, "rb") as f:
         size = f.seek(0, os.SEEK_END)
         if not size:
@@ -127,8 +135,9 @@ def look_at_paths(file, ids, workers=16):
                         raise VerifyError(f"{file}: expected a full path, not {os.fsdecode(path)!r}. For files on the "
                                           "disks of other hosts, use verify run --hosts")
                 for path, answer in zip(part, pool.map(_look, part, chunksize=500)):
-                    _add(result, there, path, answer, ids)
-    result["not_there"] = sorted(start for start, (paths, gone) in there.items() if paths == gone)
+                    _add(result, there, not_there, path, answer, ids)
+    away = {start for start, (paths, gone) in there.items() if paths == gone}
+    result["not_there"] = sorted(away | {p for p in not_there if not any(p.startswith(a + "/") for a in away)})
     return result
 
 
@@ -149,7 +158,12 @@ def _look(path):
         return e.strerror or str(e)
 
 
-def _add(result, there, path, answer, ids):
+@lru_cache(maxsize=100_000)
+def _place(folder):
+    return not_mounted(folder + "/x")
+
+
+def _add(result, there, not_there, path, answer, ids):
     name = os.fsdecode(path)
     count = there.setdefault("/".join(name.split("/")[:3]), [0, 0])
     count[0] += 1
@@ -160,6 +174,8 @@ def _add(result, there, path, answer, ids):
     result["looked_at"] += 1
     if answer is None:
         count[1] += 1
+        if place := _place(os.path.dirname(name)):
+            not_there.add(place)
         result["gone"] += 1
         if len(result["gone_examples"]) < 3:
             result["gone_examples"].append(name)

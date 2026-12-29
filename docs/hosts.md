@@ -9,13 +9,23 @@ Run it as root, or it can't look into other people's directories.
 
 - It walks every local filesystem and names the mounts it left out, such as
   network filesystems, container storage and images. `--roots DIR ...` walks
-  only those directories, and `--skip DIR ...` leaves some out.
+  only those directories, and `--skip DIR ...` leaves some out. One that
+  doesn't exist is a problem, because it may be a typo, and then nothing is
+  changed. With `--hosts` it is a problem if no host has it, and that is
+  only known at the end. So do the dry run first.
+- Container storage is left out under every path it can be seen at. idremap
+  knows the usual places of Docker, Podman, containerd, Kubernetes, LXC, LXD
+  and Incus, reads the settings of the first three, and looks at what runs.
+  Give any other place to `--skip`.
+- Files in memory (`tmpfs`, such as `/dev/shm`) are not checked. They are
+  gone after a restart.
 - A local filesystem that is in `/etc/fstab` but not mounted counts as a
   problem (exit status 2), because its disk may have died and its files
   can't be checked. Use `--skip` for one you know about, or
   `--skip-missing-disks` for all of them. They are still named, but new ones
   no longer stand out. A missing disk you name in `--roots` is never
-  skipped. `noauto` entries are only mentioned.
+  skipped. `noauto` entries are only mentioned, unless they should hold a
+  directory in `--roots`.
 - A btrfs subvolume that isn't mounted by itself, such as
   `/var/lib/machines` or a snapshot, is not walked and counts as a problem.
   Give it to `--roots` in a run of its own, and to `--skip` in the normal
@@ -27,11 +37,17 @@ Run it as root, or it can't look into other people's directories.
   take turns, also behind LVM or RAID. The output says what kind of disk it
   found and how many workers it used.
 - `--mtime +90d` counts only entries last changed more than 90 days ago. The
-  rest are still mentioned.
+  rest are still mentioned. Directories are always among the rest: one can
+  look old while people work in it every day, and with a new owner they
+  could not get in any more. Change those in a run without an age.
 - `--list-files FILE` writes every matching path to a new file, each ending
   in a zero byte because names can contain newlines.
 - An id that belongs to a different, local account on that host is left
-  alone and reported.
+  alone and reported. So is one [in a range for
+  containers](maps.md#choosing-new-ids).
+- It names the files that run as their owner or group (setuid, setgid). They
+  do that for the new one too, so look at them before you change them:
+  anybody who had the old id could have made one.
 
 It exits with 0 if nothing is on an old id, 1 if it found some, and 2 if it
 could not check everything. That is never reported as "nothing found".
@@ -78,10 +94,10 @@ idremap local chown --dry-run --config idremap.toml \
   `--hosts servers --apply --unfinished` until it says there is nothing to
   do, or do one group at a time. Hosts that did not answer last time start
   last, so they don't hold up the others. This is kept in `host-status.json`
-  in the `--records` directory, so use the same one each time. Other maps,
-  `--skip`, `--roots` or ages start from the beginning. Finish with a
-  `--dry-run` without `--unfinished`, because files on old ids may have come
-  back.
+  in the `--records` directory, so use the same one each time, with the same
+  account. Other maps, `--skip`, `--roots` or ages start from the beginning.
+  Finish with a `--dry-run` without `--unfinished`, because files on old ids
+  may have come back.
 - **A host is clean only if its own scan finished and said so.**
   Unreachable, a wrong sudo password, no Python and no answer all count as
   `NOT CHECKED`, and a scan that left something out as `PARTLY CHECKED`. The
@@ -100,10 +116,14 @@ idremap local chown --dry-run --config idremap.toml \
 - With `--apply`, the record has the result of every host, and the raw
   answers are kept next to it.
 - Your own `ansible.cfg` stays in charge of how to connect. If home
-  directories are on a mount with root squash, set `ANSIBLE_REMOTE_TMP` to a
-  local directory such as `/var/tmp/ansible-$USER`, or root can't read what
-  Ansible copies. Do the same if Ansible can't use its temp folder on a
-  host, which happens when an earlier run as root left it behind.
+  directories are on a mount with root squash, root can't read what Ansible
+  copies there. The simplest way out is `--via ssh`, which copies nothing.
+  Or set `ANSIBLE_REMOTE_TMP` to a local directory that root made
+  beforehand, that belongs to you with mode 0700, and that is in a directory
+  where only root can write. **Don't use one in `/tmp` or `/var/tmp`:**
+  another user could make it first, and change the script that root runs.
+  The same helps if Ansible can't use its temp folder on a host, which
+  happens when an earlier run as root left it behind.
 - Ubuntu 26.04 comes with a new `sudo` (sudo-rs). ansible-core 2.21.5 does
   not recognize its password prompt, 2.21.6 and 2.22 do. With an older one,
   run those hosts by themselves with `ANSIBLE_BECOME_EXE=sudo.ws` set, the
