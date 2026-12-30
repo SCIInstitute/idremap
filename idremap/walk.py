@@ -307,8 +307,13 @@ def missing_mounts(fstab, mountinfo, asked=(), walked=None, skip=()):
             return False
         if walked is None or mount_of(source, mountinfo)[0] in NETWORK:       # that is for `tree`, under any name
             return True
-        mount = max((m for m in mount_table(mountinfo) if _under(source, (m,))), key=len, default=None)
-        return mount in walked and not _under(source, skip)
+        def mount(path):
+            return max((m for m in mounts if _under(path, (m,))), key=len, default=None)
+        mounts = mount_table(mountinfo)
+        # A filesystem that is mounted twice is walked once, so any name will do. Not for btrfs, see _twin().
+        btrfs = mount(source) and mounts[mount(source)][2] == "btrfs"
+        return any(mount(name) in walked and not _under(name, skip)
+                   for name in [source, *([] if btrfs else _other_names(source, mountinfo))])
 
     mounted = set()
     for line in mountinfo.splitlines():

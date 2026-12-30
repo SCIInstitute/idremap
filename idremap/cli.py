@@ -107,7 +107,7 @@ def _records(folder):
         unsafe(folder, ours) or unsafe(os.path.realpath(folder), ours))
     if why:
         raise Stop(f"the records directory {folder} is not safe to use as root: {why}. Use --records "
-                   "with a directory of your own")
+                   "with a directory of your own, on a disk of this host")
 
 
 def _parser():

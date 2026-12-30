@@ -54,6 +54,8 @@ def unsafe(folder, owners, new_is_fine=False):
             st = os.lstat(path)
         except FileNotFoundError:
             below = path
+        except OSError as e:                 # such as a private directory on NFS with root squash
+            return f"can't look at {path}: {e.strerror}"
         else:
             if st.st_uid not in owners:
                 return f"{path} belongs to uid {st.st_uid}"

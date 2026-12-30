@@ -109,6 +109,8 @@ idremap local chown --dry-run --config idremap.toml \
 - `--skip web1:/dir` leaves a directory out on one host only. If nobody
   knows a host with that name, nothing is started: Ansible is asked for its
   whole inventory, and with `--via ssh` it has to be one of `--hosts`.
+  Without `--hosts` it has to be this host, also if the skip is in a
+  settings file that several hosts share.
 - With `--apply` and `--skip`, it first asks all hosts whether they have the
   directories to skip. If no host has one of them, it is probably a typo,
   and nothing is changed anywhere.

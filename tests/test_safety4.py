@@ -167,6 +167,18 @@ def test_the_source_of_a_missing_bind_mount_must_be_walked(tmp_path):
     assert is_problem(ROOT + f"30 20 0:50 / {tmp_path} rw - nfs srv:/x rw\n", walked=["/"]) == [False]
 
 
+def test_the_source_of_a_missing_bind_mount_under_another_name(tmp_path):
+    for name in ("one", "two/source"):
+        (tmp_path / name).mkdir(parents=True)
+    fstab = f"{tmp_path}/two/source /srv/www none bind 0 0\n"
+    for kind, problem in (("ext4", False), ("btrfs", True)):      # a btrfs subvolume is not walked from the one above it
+        table = ROOT + "".join(f"3{n} 20 8:2 {root} {tmp_path}/{name} rw - {kind} /dev/sdb rw\n"
+                               for n, (name, root) in enumerate((("one", "/"), ("two", "/sub"))))
+        walked = ["/", f"{tmp_path}/one"]
+        assert [p for _, _, p in walk.missing_mounts(fstab, table, walked=walked)] == [problem]
+        assert [p for _, _, p in walk.missing_mounts(fstab, table, walked=walked, skip=[f"{tmp_path}/one/sub"])] == [True]
+
+
 def test_a_local_list_of_which_everything_is_gone(idremap, tmp_path):
     (tmp_path / "list").write_bytes(f"{tmp_path}/a\0{tmp_path}/b/c\0".encode())
     r = idremap("verify", "paths", "--local", "--list", tmp_path / "list", uid=UIDS)
@@ -218,6 +230,18 @@ def test_a_directory_that_somebody_else_could_make_first(as_root, tmp_path):  # 
             cli._records(f"{tmp_path}/sticky/{new}")
     (tmp_path / "sticky/mine").mkdir(mode=0o755)
     cli._records(f"{tmp_path}/sticky/mine/records")
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can look everywhere here")
+def test_records_where_root_cannot_look(as_root, tmp_path):  # noqa: F811
+    # As with a private home directory on NFS with root squash, where the default records directory would be.
+    (tmp_path / "home").mkdir()
+    (tmp_path / "home").chmod(0)
+    try:
+        with pytest.raises(cli.Stop, match="can't look at .*Permission denied.*--records"):
+            cli._records(f"{tmp_path}/home/me/idremap-records")
+    finally:
+        (tmp_path / "home").chmod(0o755)
 
 
 # ---- containers ----
