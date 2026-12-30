@@ -22,6 +22,7 @@ EXPLAIN = {"db_entry_out_of_sync": "changed since the catalog was made", "entry_
 NORMAL = {"db_entry_out_of_sync", "entry_removed"}     # people use their files. Try again after the next scan
 CHECKED = "Starfish checked first: "     # its reasons for not giving an entry to our script at all
 NO_ANSWER = "no answer for"
+LOG_WAIT = 30            # seconds until the last lines of a log are there. A real one took 5
 HINTS = {"can't open file": "that agent can't see --agent-dir: use a shared directory or --agent-hosts",
          "Operation not permitted": "is there root squash on that agent's mount?",
          "Permission denied": "is there root squash on that agent's mount?",
@@ -73,7 +74,7 @@ class Jobs:
 
     def _volume(self, volume, r, ids, select):
         name = f"idremap-{self.run}-{re.sub(r'[^A-Za-z0-9_.-]', '_', volume)}"
-        worked, r["too_new"] = False, 0
+        worked, small, r["too_new"] = False, None, 0
         try:
             todo = parts(r["pairs"], ids)
             # The last part has to name every old uid. Better to know that before the first one was changed.
@@ -84,8 +85,10 @@ class Jobs:
                 for limit in sizes:
                     job = self._job(volume, name, [*filters, *select], limit, {j["id"] for j in r["jobs"]})
                     r["jobs"].append(job)
-                    if limit is None and len(sizes) > 1:
-                        r["failed"] = r["too_new"] = 0      # the full job tried what failed in the small one again
+                    if limit is None and len(sizes) > 1:    # the full job tried what failed in the small one again
+                        r["failed"] -= small["failed"]
+                        r["too_new"] -= small.get("too_new", 0)
+                    small = job
                     r["failed"] += job["failed"]
                     r["too_new"] += job.get("too_new", 0)
                     self.on_job(volume, job)
@@ -158,23 +161,28 @@ class Jobs:
 
     def _result(self, name, job, state, counts):
         done, total = counts["fs_entries_done"] or 0, counts["fs_entries_total"] or 0
-        failed = max(counts["fs_entries_failed"] or 0, total - done)
+        failed = counts["fs_entries_failed"] or 0
+        never_tried = max(0, total - done - failed)          # a job that was stopped doesn't count them as failed
         result = {"id": job["id"], "name": name, "state": state["name"], "done": done, "failed": failed,
                   "errors": counts.get("fs_entries_error_stats") or {}, "reasons": {}, "problems": [], "too_new": 0}
         problems, unread = result["problems"], None
-        if failed or not state["is_successful"]:
+        if failed or never_tried or not state["is_successful"]:
             try:
-                issues = self._issues(job["id"], result["errors"].get("no_output", 0))
+                issues, all_there = self._issues(job["id"], result["errors"].get("no_output", 0))
                 result["reasons"] = reasons(issues)
-                failed = self._too_new(result, issues)
+                self._too_new(result, issues)
+                if not all_there:
+                    unread = "its log may be incomplete: it doesn't explain every entry without an answer"
             except StarfishError as e:
                 unread = f"can't read the reasons: {e}"
+        failed = result["failed"] = result["failed"] + never_tried
         # Starfish also says "failed" when no entry got an answer, and leaving all of them was right.
         ended_well = state["is_successful"] or state["name"] == "failed" and result["too_new"] == total > 0
         if not ended_well:
             problems.append(f"job {job['id']} ended as {state['name']}")
         if failed:
             why = [EXPLAIN.get(e, e) for e in result["errors"]]
+            why += [f"{plural(never_tried, 'was', 'were')} never tried"] if never_tried else []
             problems.append(f"job {job['id']}: {failed:,} failed" + (f" ({'; '.join(why)})" if why else ""))
         if problems:
             problems += [unread] if unread else []
@@ -188,29 +196,32 @@ class Jobs:
         return result
 
     def _issues(self, number, unanswered):
-        """What the log of a job says. The lines of an agent can come some seconds after the job is over. Our script says
-        how many entries it gave no answer for, so ask again until that explains all that Starfish counted."""
-        until = time.monotonic() + 3 * self.config.poll
+        """(what the log of a job says, is that enough to judge it). The lines of an agent can come some seconds after
+        the job is over. Our script says how many entries it gave no answer for, so ask again until that explains all
+        that Starfish counted, or until there is another reason."""
+        until = time.monotonic() + LOG_WAIT
         while True:
             issues = self.sf.ask_list("job", "issues", str(number))
-            if sum(_counted(issues).values()) >= unanswered or time.monotonic() > until \
-                    or self.stop.wait(min(5, self.config.poll)):
-                return issues
+            if sum(_counted(issues).values()) >= unanswered or any(
+                    why != TOO_NEW and not why.startswith((NO_ANSWER, CHECKED)) for why in reasons(issues)):
+                return issues, True
+            if time.monotonic() > until or self.stop.wait(min(5, self.config.poll)):
+                return issues, False
 
     @staticmethod
     def _too_new(result, issues):
-        """Take out the entries that our script left because of their age, and return how many others failed. Starfish
-        only says that they have no answer, and our script how many it left. Starfish tries an entry twice, so both count
-        it twice. Only if they agree there was no other reason."""
-        errors = result["errors"]
-        left = _counted(issues).get(TOO_NEW, 0)
-        if left and left == errors.get("no_output"):
-            result["too_new"] = round(result["failed"] * left / sum(errors.values()))
+        """Take out the entries that our script left because of their age. Starfish only says that they have no answer,
+        and our script how many it left. Starfish tries an entry twice, so both count it twice. Only if they agree, and
+        our script had no other reason."""
+        errors, counted = result["errors"], _counted(issues)
+        left = counted.get(TOO_NEW, 0)
+        if left and left == errors.get("no_output") and len(counted) == 1:
+            # Rounded down: next to other errors at least one entry stays a failure.
+            result["too_new"] = result["failed"] * left // sum(errors.values())
             result["failed"] -= result["too_new"]
             result["errors"] = {e: n for e, n in errors.items() if e != "no_output"}
             result["reasons"] = {why: example for why, example in result["reasons"].items()
                                  if why != TOO_NEW and not why.startswith(NO_ANSWER)}
-        return result["failed"]
 
 
 class _NotStarted(StarfishError):
@@ -248,7 +259,7 @@ def reasons(issues):
         if m:
             found.setdefault(CHECKED + m[2], m[1])
             continue
-        m = re.match(r"Command did not return result for (\d+) paths[^\[]*(?:\['([^']+)')?", text)
+        m = re.match(r"Command did not return result for (\d+) paths?\b[^\[]*(?:\['([^']+)')?", text)
         if m:
             found.setdefault(f"{NO_ANSWER} {plural(int(m[1]), 'path')}", m[2] or "")
         elif text and not text.startswith("idremap: "):

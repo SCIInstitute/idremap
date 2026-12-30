@@ -292,12 +292,24 @@ def _other_names(path, mountinfo):
     return found
 
 
-def missing_mounts(fstab, mountinfo, asked=()):
+def missing_mounts(fstab, mountinfo, asked=(), walked=None, skip=()):
     """Local filesystems that /etc/fstab lists and that aren't mounted, such as on a dead disk. Only what is mounted
     can be walked, so without this check their files would silently be left out. Same result as plan_mounts[1].
 
     For directories that were asked for by name, any kind of filesystem that should hold them counts, also a network one
-    or one with noauto. Without it there is only an empty directory, and that would look clean."""
+    or one with noauto. Without it there is only an empty directory, and that would look clean.
+
+    walked and skip: which mounts are walked, and what is left out below them. The files of a bind mount that isn't
+    mounted are only looked at if their own directory is."""
+    def looked_at(source):
+        source = os.path.realpath(source)
+        if not os.path.isdir(source):
+            return False
+        if walked is None or mount_of(source, mountinfo)[0] in NETWORK:       # that is for `tree`, under any name
+            return True
+        mount = max((m for m in mount_table(mountinfo) if _under(source, (m,))), key=len, default=None)
+        return mount in walked and not _under(source, skip)
+
     mounted = set()
     for line in mountinfo.splitlines():
         left, right = line.split(" - ", 1)
@@ -319,7 +331,7 @@ def missing_mounts(fstab, mountinfo, asked=()):
             continue
         if holds:
             missing.append((path, "in /etc/fstab but not mounted, and it should hold what you asked for", True))
-        elif bind and not any(_under(path, (r,)) for r in asked) and os.path.isdir(_unescape(fields[0])):
+        elif bind and not any(_under(path, (r,)) for r in asked) and looked_at(_unescape(fields[0])):
             missing.append((path, f"in /etc/fstab but not mounted. Its files are in {_unescape(fields[0])}", False))
         elif len(fields) > 3 and "noauto" in fields[3].split(","):
             missing.append((path, "in /etc/fstab as noauto, and not mounted now", False))
@@ -1122,7 +1134,7 @@ def main():
     asked = [n for r in job.get("roots") or [] for n in {os.path.abspath(r), os.path.realpath(r)}]
     try:
         with open(os.path.join(etc, "fstab")) as f:
-            missing = missing_mounts(f.read(), mountinfo, asked)
+            missing = missing_mounts(f.read(), mountinfo, asked, roots, [*skip, *containers])
     except FileNotFoundError:
         missing = []
     if asked:                                # only the ones that matter for what was asked

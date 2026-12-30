@@ -68,6 +68,8 @@ idremap verify paths       --config idremap.toml --list before.list
   there, or if only the disk of the host itself is there, the storage is
   probably not mounted, and the exit status is 2. For a list from `local
   chown`, add `--local`: what isn't there any more was deleted.
+  It is still a problem if nothing of the list is there, or if it was on a
+  disk in `/etc/fstab` that isn't mounted.
 
 ## A report
 

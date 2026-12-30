@@ -11,8 +11,8 @@ Run it as root, or it can't look into other people's directories.
   network filesystems, container storage and images. `--roots DIR ...` walks
   only those directories, and `--skip DIR ...` leaves some out. One that
   doesn't exist is a problem, because it may be a typo, and then nothing is
-  changed. With `--hosts` it is a problem if no host has it, and that is
-  only known at the end. So do the dry run first.
+  changed. With `--hosts` it is a problem if no host has it. A dry run says
+  so at the end, and `--apply` asks all hosts before it changes anything.
 - Container storage is left out under every path it can be seen at. idremap
   knows the usual places of Docker, Podman, containerd, Kubernetes, LXC, LXD
   and Incus, reads the settings of the first three, and looks at what runs.
@@ -106,7 +106,9 @@ idremap local chown --dry-run --config idremap.toml \
   don't need one, `--become no` for logging in as root, and
   `--become env:NAME` reads it from an environment variable, so it is never
   in a file.
-- `--skip web1:/dir` leaves a directory out on one host only.
+- `--skip web1:/dir` leaves a directory out on one host only. If nobody
+  knows a host with that name, nothing is started: Ansible is asked for its
+  whole inventory, and with `--via ssh` it has to be one of `--hosts`.
 - With `--apply` and `--skip`, it first asks all hosts whether they have the
   directories to skip. If no host has one of them, it is probably a typo,
   and nothing is changed anywhere.

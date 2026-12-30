@@ -17,6 +17,9 @@ all:
 - `map bridge` for a group in the middle of a bridge. It was right about
   groups where that was over, and about pairs of other groups that share
   some of their members
+- the wait for the last lines of a Starfish log, if they come late. We only
+  played back the log of a real job where that happened
+- a Starfish job that stops early because too many entries failed
 - `container check` with a Podman container on an old id. Docker containers
   were found
 - hosts with a Python older than 3.12. The automated tests of what runs

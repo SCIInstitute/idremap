@@ -40,21 +40,30 @@ def _check(folder):
         if os.path.islink(path):
             raise InstallError(f"{path} is a link. Use the real path, {os.path.realpath(folder)}")
         path = os.path.dirname(path)
-    why = unsafe(folder, {0, os.geteuid()})
+    why = unsafe(folder, {0, os.geteuid()}, new_is_fine=True)          # install() looks again when it is made
     if why:
         raise InstallError(f"{why}, and the agents would run a script from it as root")
 
 
-def unsafe(folder, owners):
-    """Why somebody else could put something into this directory or in its place, or None. It doesn't have to exist."""
-    path = folder
+def unsafe(folder, owners, new_is_fine=False):
+    """Why somebody else could put something into this directory or in its place, or None. It doesn't have to exist, but
+    in a directory such as /tmp somebody else could make it first. new_is_fine: the caller looks again after making it."""
+    path, below = folder, None
     while True:
-        if os.path.exists(path):
-            st = os.stat(path)
+        try:
+            st = os.lstat(path)
+        except FileNotFoundError:
+            below = path
+        else:
             if st.st_uid not in owners:
                 return f"{path} belongs to uid {st.st_uid}"
-            if st.st_mode & 0o022 and not (st.st_mode & stat.S_ISVTX and path != folder):
-                return f"others can write to {path}"
+            # The mode of a link means nothing. Only its owner can replace it, or who can write to the directory it is in.
+            if st.st_mode & 0o022 and not stat.S_ISLNK(st.st_mode):
+                if not st.st_mode & stat.S_ISVTX or path == folder:
+                    return f"others can write to {path}"
+                if below and not new_is_fine:
+                    return f"somebody else could make {below} first. Make it yourself"
+            below = None
         if path == "/":
             return None
         path = os.path.dirname(path)

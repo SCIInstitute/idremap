@@ -157,7 +157,8 @@ def test_the_log_of_an_agent_can_come_after_the_end_of_the_job():
     assert (result["ok"], result["refused"], result["too_new"], result["failed"], asked) == (True, False, 15, 0, 3)
 
 
-def test_a_log_that_never_comes_is_a_refusal():
+def test_a_log_that_never_comes_is_a_refusal(monkeypatch):
+    monkeypatch.setattr("idremap.jobs.LOG_WAIT", 2)
     began = time.time()
     result, asked = judge([NO_ANSWER, NO_ANSWER, *LEFT], no_output=30)
     assert result["refused"] and not result["ok"] and result["too_new"] == 0 and asked > 1 and time.time() - began < 10

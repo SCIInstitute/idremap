@@ -29,7 +29,7 @@ from .ssh import ask_once
 from .starfish import Starfish, StarfishError, count_all, list_paths, no_folders, selection
 from .verify import (CLEAN, FOUND, NOT_KNOWN, VerifyError, history_key, ids_standing, look_at_paths, remember,
                      standing)
-from .walk import NO_SUCH_SKIP, parse_age
+from .walk import NO_SUCH_SKIP, parse_age, skips_for
 from .words import plural, progress
 
 OK, FOUND_PROBLEMS, COULD_NOT_CHECK, INTERRUPTED = 0, 1, 2, 130
@@ -101,11 +101,12 @@ def _records(folder):
     if os.geteuid() != 0:
         return
     ours = {0, int(os.environ.get("SUDO_UID") or 0)}
+    folder = os.path.abspath(folder)         # with a slash at the end, a link would not look like one
     why = "it is a link" if os.path.islink(folder) else (
         # Under the name that was given somebody could change a link, and under the real one a directory.
-        unsafe(os.path.abspath(folder), ours) or unsafe(os.path.realpath(folder), ours))
+        unsafe(folder, ours) or unsafe(os.path.realpath(folder), ours))
     if why:
-        raise Stop(f"the records directory {os.path.abspath(folder)} is not safe to use as root: {why}. Use --records "
+        raise Stop(f"the records directory {folder} is not safe to use as root: {why}. Use --records "
                    "with a directory of your own")
 
 
@@ -582,7 +583,8 @@ def local_chown(args, config):
     job.update(apply=args.apply, acl=args.acl)
     not_checked = _not_checked(chosen, config)
     hosts = matching(args.hosts, config) if args.hosts else None
-    began, before = time.time(), []
+    _skip_hosts(config.skip, hosts, config)
+    began, before, first = time.time(), [], None
     if args.unfinished:
         done = done_before(config.records, job_key(job))
         before, hosts = [h for h in hosts if h in done], [h for h in hosts if h not in done]
@@ -601,7 +603,7 @@ def local_chown(args, config):
             progress("the slowest first, going by earlier runs")
     check = hosts and config.skip and (args.apply or before)
     if check:
-        _look_for_skips(before + hosts, job, config)
+        first = _look_for_skips(before + hosts, job, config)
     # x: never write over an earlier list or record. Both are opened before anything changes.
     with open(args.list_files, "xb") if args.list_files else nullcontext() as out, \
             _record(config.records, f"local-{'acl' if args.acl else 'chown'}") if args.apply else nullcontext() as record:
@@ -609,8 +611,7 @@ def local_chown(args, config):
             _write_line(record, {"started": _now(), "command": sys.argv, "hosts": hosts, "job": job})
         if hosts:
             results = _scan_hosts(hosts, job, config, out, record)
-            if not check:
-                _typos(results)
+            _typos(results, first)
         else:
             summary = scan(job, _lister(out, ""))
         if record:
@@ -840,6 +841,7 @@ def tree_chown(args, config):
     hosts = matching(args.host, config, exclude=False) if args.host else None
     if hosts and len(hosts) != 1:
         raise Stop(f"--host needs one host, and {args.host} is {len(hosts)}: {' '.join(hosts)}")
+    _skip_hosts(config.tree_skip, hosts, config)
     job = {kind: {str(e.old): [e.new, e.name] for e in entries if e.old != e.new} for kind, entries in chosen.items()}
     job.update(tree=True, acl=args.acl, apply=args.apply, roots=args.roots, skip=config.tree_skip or [], max_disks=1,
                snapshots=list(config.snapshot_dirs), tree_jobs=config.tree_jobs, timeout=config.tree_timeout,
@@ -1459,13 +1461,29 @@ def _exit_status(summaries, applied):
     return FOUND_PROBLEMS if left else OK
 
 
+def _skip_hosts(skips, hosts, config):
+    """Stop if a skip such as web1:/dir is for a host that nobody knows, or the directory would be changed without a
+    word. A settings file can have skips for hosts that aren't in this run, so ask Ansible for all it knows."""
+    def strangers(names):
+        return [s for s in skips or [] if not skips_for([s], names)]
+    unknown = strangers(hosts or [os.uname().nodename])
+    if unknown and hosts and config.via != "ssh":
+        unknown = strangers([*hosts, *matching("all", config, exclude=False)])
+    if unknown:
+        raise Stop(f"{', '.join(unknown)} should be skipped, and {'no host of this run' if hosts else 'this host does not'}"
+                   f"{' has' if hosts else ' have'} that name. Is the name misspelled? Correct or remove it")
+
+
 def _look_for_skips(hosts, job, config):
     """Before the first change: is there a directory to skip that no host has? Also ask the hosts that are done already,
-    because it can be one of theirs."""
+    because it can be one of theirs. Returns what they said."""
     if config.become == "ask":
         ask_once()
     progress("looking for the directories to skip first")
     results = _scan_hosts(hosts, {**job, "only_skips": True, "apply": False, "list": False}, config, None, None)
+    if not any(s["host"] and not s["error"] for s in results.values()):
+        raise Stop("nothing was changed: none of the hosts could say whether it has the directories to skip. "
+                   + "; ".join(sorted(f"{h}: {s['error'] or 'no answer'}" for h, s in results.items())))
     _typos(results)
     typos = sorted({n["path"] for s in results.values() for n in s["not_walked"] if n["problem"]})
     if typos:
@@ -1473,13 +1491,16 @@ def _look_for_skips(hosts, job, config):
         raise Stop(f"nothing was changed: {', '.join(typos)} should be skipped and doesn't exist. Is it a typo? Correct "
                    "or remove it. If only one host has it, write HOST:DIR"
                    + (f". No answer from {' '.join(silent)}" if silent else ""))
+    return results
 
 
-def _typos(results):
+def _typos(results, first=None):
     """A directory to skip that only some hosts have is normal. If no host has it, it is probably misspelled, and the one
-    that was meant was not left out."""
+    that was meant was not left out. `first` is what hosts said before the run, also ones that are not in it."""
     answers = [s for s in results.values() if s["host"]]
-    nowhere = [{n["path"] for n in s["not_walked"] if n["why"] == NO_SUCH_SKIP} for s in answers]
+    # A host that broke off may not have come to this, so it doesn't count as one that has the directory.
+    nowhere = [{n["path"] for n in s["not_walked"] if n["why"] == NO_SUCH_SKIP}
+               for s in [*answers, *(first or {}).values()] if s["host"] and not s.get("error")]
     for path in set.intersection(*nowhere) if nowhere else ():
         for s in answers:
             s["complete"] = False

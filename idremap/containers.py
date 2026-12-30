@@ -129,13 +129,17 @@ class Files:
         self.seen.add(path)
         try:
             text = self._read(path)
-            settings = self._read(os.path.join(os.path.dirname(path), ".env"), missing="")
         except FileNotFoundError:
             self.not_checked(path, "this file is gone, and a container was made from it", problem=False)
             return
         except OSError as e:
             self.not_checked(path, _reason(e))
             return
+        variables_file, settings = os.path.join(os.path.dirname(path), ".env"), ""
+        try:
+            settings = self._read(variables_file, missing="")
+        except OSError as e:
+            self.not_checked(variables_file, _reason(e))
         if len(text) == BIGGEST:
             self.not_checked(path, "very long, so only the first part was looked at")
         long = sum(len(line) > LONG for line in text.splitlines())

@@ -14,9 +14,10 @@ from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 from itertools import islice
 
-from .walk import not_mounted
+from .walk import missing_mounts, mounts_now, not_mounted
 
 HISTORY = "verify.jsonl"
+FSTAB = "/etc/fstab"
 CLEAN, FOUND, NOT_KNOWN = "clean", "found", "not known"
 EXAMPLES = 20
 
@@ -116,9 +117,11 @@ def ids_standing(folder, key, ids, leave_out=()):
 
 def look_at_paths(file, ids, workers=16, local=False):
     """Look at every path of a list on the disk itself. ids: {"uid": old ids, "gid": old ids}.
-    local: the list is from a disk of this host, so what isn't there was deleted, and no volume is missing."""
+    local: the list is from a disk of this host, so what isn't there was deleted. Unless nothing is there, or it was on
+    a disk that /etc/fstab lists and that isn't mounted."""
     result = {"paths": 0, "looked_at": 0, "on_old_ids": 0, "gone": 0, "examples": [], "gone_examples": [], "errors": {},
               "not_there": []}
+    disks = _missing_disks() if local else []
     there, not_there = {}, set()             # {start of the path: [paths, gone]}, and volumes that aren't mounted
     with open(file, "rb") as f:
         size = f.seek(0, os.SEEK_END)
@@ -136,9 +139,11 @@ def look_at_paths(file, ids, workers=16, local=False):
                         raise VerifyError(f"{file}: expected a full path, not {os.fsdecode(path)!r}. For files on the "
                                           "disks of other hosts, use verify run --hosts")
                 for path, answer in zip(part, pool.map(_look, part, chunksize=500)):
-                    _add(result, there, not_there, path, answer, ids)
+                    _add(result, there, not_there, path, answer, ids, disks if local else None)
     away = {start for start, (paths, gone) in there.items() if paths == gone}
-    result["not_there"] = [] if local else sorted(away | {p for p in not_there if not any(p.startswith(a + "/") for a in away)})
+    if local and result["gone"] < result["paths"]:
+        away = set()
+    result["not_there"] = sorted(away | {p for p in not_there if not any(p.startswith(a + "/") for a in away)})
     return result
 
 
@@ -164,7 +169,16 @@ def _place(folder):
     return not_mounted(folder + "/x")
 
 
-def _add(result, there, not_there, path, answer, ids):
+def _missing_disks():
+    try:
+        with open(FSTAB) as f:
+            return [os.fsencode(path.rstrip("/") + "/") for path, _, _ in missing_mounts(f.read(), mounts_now())]
+    except FileNotFoundError:
+        return []
+
+
+def _add(result, there, not_there, path, answer, ids, disks=None):
+    """disks: for a local list, where disks should be mounted and aren't."""
     name = os.fsdecode(path)
     count = there.setdefault("/".join(name.split("/")[:3]), [0, 0])
     count[0] += 1
@@ -175,7 +189,9 @@ def _add(result, there, not_there, path, answer, ids):
     result["looked_at"] += 1
     if answer is None:
         count[1] += 1
-        if place := _place(os.path.dirname(name)):
+        if disks is not None:
+            not_there.update(os.fsdecode(d).rstrip("/") for d in disks if path.startswith(d))
+        elif place := _place(os.path.dirname(name)):
             not_there.add(place)
         result["gone"] += 1
         if len(result["gone_examples"]) < 3:
