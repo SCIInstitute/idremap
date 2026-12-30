@@ -12,9 +12,11 @@ Starfish 6.7. **Not tried for real yet**, only with pretend data or not at
 all:
 
 - a change that stops because the new owner is over quota
-- `active check` on a Slurm node that runs jobs of somebody on an old id
-- `--become nopassword`, for sites where `sudo` asks for nothing
-- `map bridge` for a group in the middle of a bridge
+- `--become nopassword` with an ordinary account. It worked from an account
+  that logs in as root
+- `map bridge` for a group in the middle of a bridge. It was right about
+  groups where that was over, and about pairs of other groups that share
+  some of their members
 - `container check` with a Podman container on an old id. Docker containers
   were found
 - hosts with a Python older than 3.12. The automated tests of what runs

@@ -8,6 +8,7 @@ Starting a job and waiting for it are separate commands, so a lost connection ne
 import re
 import sys
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 
 from .starfish import AT_ONCE, TOO_LONG, StarfishError, fits, no_folders, selection
@@ -163,7 +164,7 @@ class Jobs:
         problems, unread = result["problems"], None
         if failed or not state["is_successful"]:
             try:
-                issues = self.sf.ask_list("job", "issues", str(job["id"]))
+                issues = self._issues(job["id"], result["errors"].get("no_output", 0))
                 result["reasons"] = reasons(issues)
                 failed = self._too_new(result, issues)
             except StarfishError as e:
@@ -186,14 +187,23 @@ class Jobs:
                                  or any(not why.startswith(CHECKED) for why in result["reasons"]))
         return result
 
+    def _issues(self, number, unanswered):
+        """What the log of a job says. The lines of an agent can come some seconds after the job is over. Our script says
+        how many entries it gave no answer for, so ask again until that explains all that Starfish counted."""
+        until = time.monotonic() + 3 * self.config.poll
+        while True:
+            issues = self.sf.ask_list("job", "issues", str(number))
+            if sum(_counted(issues).values()) >= unanswered or time.monotonic() > until \
+                    or self.stop.wait(min(5, self.config.poll)):
+                return issues
+
     @staticmethod
     def _too_new(result, issues):
         """Take out the entries that our script left because of their age, and return how many others failed. Starfish
         only says that they have no answer, and our script how many it left. Starfish tries an entry twice, so both count
         it twice. Only if they agree there was no other reason."""
         errors = result["errors"]
-        found = [re.fullmatch(rf"idremap: (\d+) {re.escape(TOO_NEW)}", _text(i)) for i in issues]
-        left = sum(int(m[1]) for m in found if m)
+        left = _counted(issues).get(TOO_NEW, 0)
         if left and left == errors.get("no_output"):
             result["too_new"] = round(result["failed"] * left / sum(errors.values()))
             result["failed"] -= result["too_new"]
@@ -214,6 +224,15 @@ def explain(why, example):
 
 def _text(issue):
     return str(issue.get("error_message") or issue.get("msg") or "").strip()
+
+
+def _counted(issues):
+    """{reason: how many entries our script gave no answer for because of it}"""
+    found = {}
+    for m in (re.fullmatch(r"idremap: (\d+) (.+)", _text(i), re.DOTALL) for i in issues):
+        if m:
+            found[m[2]] = found.get(m[2], 0) + int(m[1])
+    return found
 
 
 def reasons(issues):

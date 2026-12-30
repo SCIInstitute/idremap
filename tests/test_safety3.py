@@ -119,7 +119,7 @@ def test_a_file_that_is_too_new_does_not_stop_the_rest(apply, tree, tmp_path):  
     os.utime(tree / "f000")                      # changed since the scan
     r = apply("--mtime", "+90d", entries=entries)
     assert r.returncode == 1 and len(commands(tmp_path, "job", "start")) == 2, r.stdout
-    assert "PROBLEM" not in r.stdout and "1 left because of its age" in r.stdout and "149 done of 150" in r.stdout
+    assert "PROBLEM" not in r.stdout and "  1 left because of its age" in r.stdout and "149 done of 150" in r.stdout
     assert [os.stat(tree / f"f{n:03}").st_gid for n in (0, 1, 149)] == [GID, OTHER, OTHER]
 
 
@@ -129,19 +129,59 @@ def test_only_files_that_are_too_new(apply, tree):  # noqa: F811
     assert r.returncode == 1 and "PROBLEM" not in r.stdout and "1 left because of its age" in r.stdout, r.stdout
 
 
-def test_too_new_next_to_a_real_refusal_still_stops():
+def judge(*answers, poll=1, **errors):
+    """What idremap makes of a job with 15 failed entries, if Starfish gives these lines of the log, one list each time
+    it is asked. The last list stays."""
     from idremap.config import Config
     from idremap.jobs import Jobs
+    asked = []
 
     class Sf:
         host = None
 
         def ask_list(self, *_):
-            return [{"error_message": f"idremap: {why}: /data/x"} for why in (walk.TOO_NEW, "Operation not permitted")]
-    jobs = Jobs(Sf(), Config(agent_dir="/agent"), "run", lambda *_: None)
-    counts = {"fs_entries_total": 9, "fs_entries_done": 1, "fs_entries_failed": 8, "fs_entries_error_stats": {"no_output": 16}}
-    result = jobs._result("n", {"id": 1}, {"name": "done", "is_successful": True}, counts)
-    assert result["refused"] and not result["ok"] and not result["too_new"]
+            asked.append(1)
+            return [{"error_message": line} for line in answers[min(len(asked), len(answers)) - 1]]
+    jobs = Jobs(Sf(), Config(agent_dir="/agent", poll=poll), "run", lambda *_: None)
+    counts = {"fs_entries_total": 150, "fs_entries_done": 135, "fs_entries_failed": 15, "fs_entries_error_stats": errors}
+    return jobs._result("n", {"id": 1}, {"name": "done", "is_successful": True}, counts), len(asked)
+
+
+NO_ANSWER = "Command did not return result for 15 paths (limited: to 10): ['/data/f1', '/data/f2']; "
+LEFT = [f"idremap: 15 {walk.TOO_NEW}", f"idremap: {walk.TOO_NEW}: /data/f1"]
+
+
+def test_the_log_of_an_agent_can_come_after_the_end_of_the_job():
+    # Seen with Starfish 6.7: each entry is tried twice, and the lines of one agent came some seconds later.
+    result, asked = judge([NO_ANSWER], [NO_ANSWER, NO_ANSWER, *LEFT], [NO_ANSWER, NO_ANSWER, *LEFT, *LEFT], no_output=30)
+    assert (result["ok"], result["refused"], result["too_new"], result["failed"], asked) == (True, False, 15, 0, 3)
+
+
+def test_a_log_that_never_comes_is_a_refusal():
+    began = time.time()
+    result, asked = judge([NO_ANSWER, NO_ANSWER, *LEFT], no_output=30)
+    assert result["refused"] and not result["ok"] and result["too_new"] == 0 and asked > 1 and time.time() - began < 10
+
+
+def test_a_real_refusal_is_known_without_waiting():
+    lines = ["idremap: 15 Disk quota exceeded", "idremap: Disk quota exceeded: /data/f1"]
+    result, asked = judge([NO_ANSWER, NO_ANSWER, *lines, *lines], no_output=30)
+    assert result["refused"] and asked == 1 and "over quota" in " ".join(result["problems"])
+    assert judge(["path=\"/data/f1\" pre-verification: file mtime changed from 1 to 2"], db_entry_out_of_sync=30)[1] == 1
+
+
+def test_too_new_next_to_a_real_refusal_still_stops():
+    lines = [f"idremap: 7 {walk.TOO_NEW}", "idremap: 8 Operation not permitted", "idremap: Operation not permitted: /data/x"]
+    result, asked = judge([*lines, *lines], no_output=30)
+    assert result["refused"] and not result["ok"] and not result["too_new"] and asked == 1
+
+
+@needs_group
+def test_several_files_that_are_too_new(apply, tree):  # noqa: F811
+    for name in ("one", "two"):
+        (tree / name).write_text("x")
+    r = apply("--mtime", "+90d", entries=[entry(name, gid=GID, mtime=5) for name in ("one", "two")])
+    assert r.returncode == 1 and "  2 left because of their age" in r.stdout, r.stdout
 
 
 def test_left_files_of_the_small_job_count_once():

@@ -1042,9 +1042,8 @@ def batch(job, paths):
             failed.setdefault(problem.strerror or str(problem), []).append(name)
             continue
         answer += [path, done.encode()]
-    if TOO_NEW in failed:                    # jobs.py compares this with the count of Starfish
-        print(f"idremap: {len(failed[TOO_NEW])} {TOO_NEW}", file=sys.stderr)
     for why, names in failed.items():
+        print(f"idremap: {len(names)} {why}", file=sys.stderr)         # jobs.py compares this with the count of Starfish
         shown = [ascii(n)[1:-1] if "\n" in n or not n.isprintable() else n for n in names[:EXAMPLES]]
         if len(names) > EXAMPLES:
             shown.append(f"{len(names) - EXAMPLES} more")

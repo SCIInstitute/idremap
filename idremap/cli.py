@@ -29,7 +29,7 @@ from .ssh import ask_once
 from .starfish import Starfish, StarfishError, count_all, list_paths, no_folders, selection
 from .verify import (CLEAN, FOUND, NOT_KNOWN, VerifyError, history_key, ids_standing, look_at_paths, remember,
                      standing)
-from .walk import NO_SUCH_SKIP, TOO_NEW, parse_age
+from .walk import NO_SUCH_SKIP, parse_age
 from .words import plural, progress
 
 OK, FOUND_PROBLEMS, COULD_NOT_CHECK, INTERRUPTED = 0, 1, 2, 130
@@ -989,7 +989,7 @@ def _print_volume(volume, r, entries):
     for problem in r["problems"]:
         print(f"  PROBLEM: {problem}")
     if r.get("too_new"):
-        print(f"  {r['too_new']:,} {TOO_NEW}")
+        print("  " + plural(r["too_new"], "left because of its age", "left because of their age"))
     for j in r.get("jobs", []) if words.level > 0 else []:
         print(f"  job {j['id']} ({j['state']}): {j['done']:,} done, {j['failed']:,} failed")
     if r["catalog"] and r["catalog"]["date"]:
@@ -1412,7 +1412,7 @@ def _run_lines(runs, every=False):
             many = {"host": "hosts", "volume": "volumes", "directory": "directories"}[kind]
             facts.append(f"{states.count(DONE)} of {len(states)} {many} done")
         if r["too_new"]:
-            facts.append(f"{r['too_new']:,} left because of their age")
+            facts.append(plural(r["too_new"], "left because of its age", "left because of their age"))
         if r["lost"]:
             facts.append(f"{r['lost']:,} lost setuid, setgid or capabilities")
         when = time.strftime("%Y-%m-%d %H:%M", time.localtime(r["started"]))
@@ -1608,7 +1608,7 @@ def _print_host(host, s, applied):
         if s["joined"]:
             facts.append(f"{s['joined']:,} had the new id too")
         if s["too_new"]:
-            facts.append(f"{s['too_new']:,} more left because of their age")
+            facts.append(plural(s["too_new"], "more left because of its age", "more left because of their age"))
         if not s["root"]:
             facts.append("NOT running as root")
     print(f"{host}: {', '.join(facts)}")

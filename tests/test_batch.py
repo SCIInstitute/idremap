@@ -76,8 +76,8 @@ def test_a_failure_is_left_out_of_the_answer_and_explained(batch, tree):
     answers, err, status = batch(files, gid={str(GID): [54321, "not-mine"]})
     assert answers == {} and status == 0
     lines = err.splitlines()
-    assert lines[0] == f"idremap: Operation not permitted: {files[0]}"
-    assert len(lines) == 21 and lines[-1] == "idremap: Operation not permitted: 10 more"
+    assert lines[:2] == ["idremap: 30 Operation not permitted", f"idremap: Operation not permitted: {files[0]}"]
+    assert len(lines) == 22 and lines[-1] == "idremap: Operation not permitted: 10 more"
 
 
 @needs_group
